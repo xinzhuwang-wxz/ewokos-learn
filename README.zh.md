@@ -2,6 +2,8 @@
 
 > [English](README.md) | **中文**
 
+**[在线源码精读：从系统启动到边缘推理恢复](https://xinzhuwang-wxz.github.io/ewokos-learn/reading/)**
+
 **一个面向学习与复现实验的 EwokOS 源码树，包含可重建系统、实测优化和可观察的故障恢复。**
 
 本仓库基于 **[MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**，原作者为 **Misa.Z**。它是独立维护的学习型源码快照，不是上游镜像，也不替代原项目；上游最新开发和作者动态请以 [EwokOS 原仓库](https://github.com/MisaZhu/ewokos) 为准。
@@ -62,7 +64,7 @@ python3 tools/edge/run_edge202_guest.py \
 3. 随后合法推理再次成功，输出相同 token IDs；
 4. 正常 logout，QEMU 退出码为 0。
 
-机器可读结果位于 `/tmp/ewokos-edge-check/guest/result.json`，记录源码版本、模型/cubin/镜像哈希、命令输出和 QEMU 退出状态。对于没有 `.git` 的源码归档，runner 可以读取 `.edge-source-revisions.txt` 核对源码身份。
+机器可读结果位于 `/tmp/ewokos-edge-check/result.json`，记录源码版本、模型/cubin/镜像哈希、命令输出和 QEMU 退出状态。对于没有 `.git` 的源码归档，runner 可以读取 `.edge-source-revisions.txt` 核对源码身份。
 
 ## ewokos-learn 做了哪些改动
 

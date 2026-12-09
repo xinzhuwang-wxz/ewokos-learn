@@ -2,6 +2,8 @@
 
 > **English** | [中文](README.zh.md)
 
+**[Online Source Reading (中文): ewokos-learn from boot to edge inference](https://xinzhuwang-wxz.github.io/ewokos-learn/reading/)**
+
 **A learning-oriented EwokOS source tree with reproducible builds, measured optimizations, and observable failure recovery.**
 
 This repository is based on **[MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**, created by **Misa.Z**. It is an independently maintained learning snapshot, not an upstream mirror or a replacement for the original project. For upstream development and the author's latest work, follow [the upstream EwokOS repository](https://github.com/MisaZhu/ewokos).
@@ -62,7 +64,7 @@ Use a new, nonexistent output directory. The runner performs one AArch64 cold bo
 3. The valid inference then succeeds again with the same token IDs.
 4. Logout completes and QEMU exits with status 0.
 
-The machine-readable result is written to `/tmp/ewokos-edge-check/guest/result.json`. It records the source revision, model/cubin/image hashes, command output, and QEMU exit status. Archive builds can use `.edge-source-revisions.txt` when no `.git` directory is present.
+The machine-readable result is written to `/tmp/ewokos-edge-check/result.json`. It records the source revision, model/cubin/image hashes, command output, and QEMU exit status. Archive builds can use `.edge-source-revisions.txt` when no `.git` directory is present.
 
 ## What changed in ewokos-learn
 
