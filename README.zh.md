@@ -1,77 +1,52 @@
-# EwokOS
+# ewokos-learn
 
 > [English](README.md) | **中文**
 
-EwokOS 是一个面向边缘计算与操作系统学习的轻量级微内核系统。它不是 Linux 的改造版本：内核、用户空间服务、窗口系统和原生 `libewoksys` 均由项目实现，并在此之上集成可移植第三方库。
+**一个面向学习与复现实验的 EwokOS 源码树，包含可重建系统、实测优化和可观察的故障恢复。**
 
-本仓库是整理后的**完整普通源码树**：`hardwares/` 和 `projects/` 已直接纳入，不再依赖子模块、额外源码包或内部工作目录。
+本仓库基于 **[MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**，原作者为 **Misa.Z**。它是独立维护的学习型源码快照，不是上游镜像，也不替代原项目；上游最新开发和作者动态请以 [EwokOS 原仓库](https://github.com/MisaZhu/ewokos) 为准。
 
-## 目录
+## 为什么有 ewokos-learn
 
-- [项目特点](#项目特点)
-- [快速开始](#快速开始)
-- [可复现验证](#可复现验证)
-- [性能复测结果](#性能复测结果)
-- [源码结构](#源码结构)
-- [系统架构](#系统架构)
-- [平台与能力边界](#平台与能力边界)
-- [安全与发布约定](#安全与发布约定)
-- [文档与许可](#文档与许可)
+`ewokos-learn` 把一轮精简、优化和恢复工程整理成别人能够直接阅读、构建和核对的源码：
 
-## 项目特点
+- **一次克隆即完整源码**：`hardwares/` 和 `projects/` 已收为普通目录，不依赖子模块、内部 worktree 或额外源码包。
+- **改动可以实际运行**：存储热插拔与重挂恢复、服务重启、客体固定推理和针对性性能优化都有真实入口。
+- **数字同时给出边界**：A/B 结果注明载体、正确性护栏和未测项目，不把局部收益写成所有硬件的普遍结论。
+- **保留源码而非过程堆积**：内部票据、凭据、构建镜像、云端文件和庞大的研究过程产物不进入发布仓库。
 
-- **微内核与可组合用户态**：内核负责调度、内存、中断、IPC、信号与系统调用；文件系统、网络、显示和大多数驱动以用户服务实现。
-- **完整的系统栈**：提供 shell、VFS、ext2/ext3、类 X 桌面、网络服务，以及面向 QEMU、x86、ARM、AArch64 和 RISC-V 的机器移植。
-- **面向边缘 AI**：KUDA 提供 CUDA 驱动 API 兼容层；OpenCL、Vulkan、GLES2/EGL 与 CPU 回退让相同应用可以使用不同计算后端。
-- **可实际验证**：从源码构建 AArch64 镜像，在 QEMU 中完成启动、固定推理、非法输入拒绝及恢复，而不仅是静态展示代码。
-- **适合阅读与实验**：按机器组织构建配方，便于从启动、驱动、VFS、IPC 到应用层逐层学习和修改。
+微内核架构和广泛的平台支持来自上游 EwokOS；本仓库主要交付下文所列的整理、优化、恢复和学习路径。
 
-## 快速开始
+## 从一条完整验证闭环开始
 
 ### 环境要求
 
-AArch64 示例需要：
+AArch64 QEMU 示例需要：
 
-- POSIX 构建环境、`make`、Python 3
+- POSIX 构建环境、`make` 和 Python 3
 - `aarch64-none-elf-gcc`
 - `qemu-system-aarch64`
-- `e2cp`、`e2fsck`（通常来自 e2tools/e2fsprogs）
+- `e2cp` 和 `e2fsck`，通常来自 e2tools/e2fsprogs
 
-不同机器端口使用不同交叉工具链，请同时参考目标目录下的 `README` 和 `Makefile`。
+其它机器端口使用各自的交叉工具链和构建配方。
 
-### 获取源码
+### 构建并启动
 
 ```sh
 git clone https://github.com/xinzhuwang-wxz/ewokos-learn.git
 cd ewokos-learn
-```
 
-不需要执行 `git submodule update`，仓库已包含全部所需源码。
-
-### 构建并启动 AArch64 virt
-
-```sh
 make -C porting.qemu/system x
 make -C porting.qemu/system sd
 make -C porting.qemu/kernel PAGE_SIZE=64k
 make -C porting.qemu/kernel run-headless PAGE_SIZE=64k
 ```
 
-`x` 构建完整用户态，`sd` 生成 ext3 根文件系统，`kernel` 生成内核。`run-headless` 使用当前机器配方启动 QEMU；终端类型和 GUI 配置也可以参考 `porting.qemu/README.md`。
+不需要执行 `git submodule update`。终端和 GUI 配置见 `porting.qemu/README.md`。
 
-登录后可执行：
+### 验证推理、错误拒绝与恢复
 
-```sh
-ls /
-cat /etc/passwd
-echo EWOK_OK
-```
-
-## 可复现验证
-
-### 边缘 AI 推理与错误恢复
-
-仓库包含固定的微型 GGUF、算子 cubin 和参考 token 序列，无需下载大模型。完成上述构建后，在一个新的输出目录执行：
+仓库已经包含微型 GGUF、算子 cubin 和参考 token 序列，这项检查无需下载大模型：
 
 ```sh
 python3 tools/edge/run_edge202_guest.py \
@@ -80,108 +55,83 @@ python3 tools/edge/run_edge202_guest.py \
   --output-dir /tmp/ewokos-edge-check
 ```
 
-该入口在同一冷启动中验证：
+请使用一个尚不存在的输出目录。runner 会在同一次 AArch64 冷启动中检查：
 
-1. 固定输入产生 `ids: 177 106 177`；
-2. malformed 输入和越界 token 被明确拒绝；
-3. 非法模型返回明确错误；
-4. 合法推理随后再次成功；
-5. 正常 logout，QEMU 退出码为 0。
+1. 输入 `1,5,9` 精确产生 `ids: 177 106 177`；
+2. malformed 输入、token ID 256 和非法模型分别明确失败；
+3. 随后合法推理再次成功，输出相同 token IDs；
+4. 正常 logout，QEMU 退出码为 0。
 
-输出目录必须不存在，避免旧结果覆盖新证据。脚本也支持从 `.edge-source-revisions.txt` 读取归档源码身份，不要求归档目录一定是 Git 工作区。
+机器可读结果位于 `/tmp/ewokos-edge-check/guest/result.json`，记录源码版本、模型/cubin/镜像哈希、命令输出和 QEMU 退出状态。对于没有 `.git` 的源码归档，runner 可以读取 `.edge-source-revisions.txt` 核对源码身份。
 
-### 其它验证入口
+## ewokos-learn 做了哪些改动
 
-- `tools/edge/run_qwen_cpu_perf.sh`：固定 Qwen 模型、输入、CPU 核与输出 IDs 的 A/A、A/B 测量。
-- `hardwares/x86/kernel/scripts/matrix_run.sh`：x86 BIOS/UEFI、IDE/AHCI 启动矩阵。
+| 方向 | 本快照中的工作 | 查看与复验入口 |
+|---|---|---|
+| 源码组织 | 主仓、hardwares 和 projects 合并为一个普通 Git 源码树 | 正常 clone 即可，无子模块或隐藏源码依赖 |
+| AArch64 边缘 AI | 加入固定模型/cubin 与客体 runner，覆盖成功、非法输入、非法模型和恢复 | `tools/edge/run_edge202_guest.py` |
+| virtfs | 对校验读取进行批量化，同时保留逐块内容检查 | `tools/edge/` 中 virtfs 入口及下方实测 |
+| CPU 推理 | 优化固定 Qwen CPU 路径，不改变输出 IDs，不跳过 load/prefill/RSS 护栏 | `projects/llm/`、`tools/edge/run_qwen_cpu_perf.sh` |
+| 图形 | 降低 macgl CPU fragment 耗时，并保留配对像素和 RSS 检查 | `projects/opengl/` 及正式测量工具 |
+| 存储恢复 | 修复 AHCI/NVMe 启动 BAR 恢复、NVMe 有界完成等待和负退出码保留 | `hardwares/x86/kernel/scripts/matrix_run.sh` 与 x86 存储驱动 |
+| 服务恢复 | 复验 SSH 重启、HTTP 400 后恢复、NFS 缺失后恢复 | 既有网络服务和恢复入口 |
+| 代码清理 | 删除未使用的 `kmalloc_vm/kfree_vm`；修复 SDL 有符号移位 UB，四组 RGBA 输出逐字节一致 | x86 内核符号表与 SDL alpha 路径 |
+| 发布安全 | 移除真实无线配置和固定私钥，保留首启 SSH host key 生成及许可证说明 | 网络配置示例和各 `LICENSE` 文件 |
 
-其它性能入口可按对应机器和工具目录复现；发布不包含研究过程的原始输出。发布仓库只保留源码与必要测试资产。
+这是已完成一轮工程的学习快照，不表示上游每个平台和功能都在本轮重新测试过。
 
-## 性能复测结果
+## 实测结果
 
-以下结果来自本分支的相同载体、相同配置 A/B。原版 A 的公开基线直接复用，当前 B 重新构建和测量；不把跨硬件数字解释成普遍收益。
+原版 A 使用保留的基线数字，当前 B 按冻结配置重新构建和测量。结果只适用于列出的载体，不外推为所有环境的收益。
 
-| 维度 | 原版 A | 当前 B | 结果 |
+| 维度 | 原版 A | ewokos-learn B | 结果 |
 |---|---:|---:|---|
-| virtfs 1 MiB 批量读取 | 7.691376 MiB/s | 14.604884 MiB/s | **+89.886%**，超过 2.106618 MiB/s 噪声带 |
+| virtfs 1 MiB 校验读取 | 7.691376 MiB/s | 14.604884 MiB/s | **+89.886%**，超过 2.106618 MiB/s 噪声带 |
 | Qwen3-4B Q4_K_M，Linux x86_64 CPU | 0.147472 tok/s | 0.160300 tok/s | **+8.699%**；decode 降低 **8.002%** |
 | macgl CPU fragment，macOS arm64 | 326.338 ms | 247.372 ms | **−78.966 ms（24.198%）**，超过 75.324 ms 噪声带 |
 
-正确性护栏同时通过：virtfs 每次读取逐块校验；Qwen 输出 IDs、load/prefill/RSS、400 后恢复均通过；macgl 五对方向、配对收益、RSS 与像素对照均通过。
+计时之外，正确性护栏同时通过：virtfs 逐块检查；Qwen 输出 IDs、load/prefill/RSS 和 HTTP 恢复；macgl 配对方向、配对收益、RSS 和像素对照。
 
-其它精简与恢复结果包括：
+最终完整克隆在源码版本 `0bd1f2b6` 上再次通过 AArch64 启动 → 推理 → 错误 → 恢复闭环，参考 token IDs 完全一致，QEMU 退出码为 0。AHCI/NVMe 重插与重挂、x86 HDD 七项启动、SSH/NFS/HTTP 恢复以及 x86 旧符号移除检查也均通过。
 
-- AHCI/NVMe 挂载、读写、同步、卸载重挂、移除错误、重插与冷启动回读；x86 HDD 七项启动矩阵全部通过。
-- 删除未使用的 `kmalloc_vm/kfree_vm` 实现，当前 x86 内核符号表不再包含这些旧接口。
-- SDL alpha 有符号移位 UB 已修复，四组 RGBA 输出逐字节一致。
+## 推荐的源码学习路径
 
-板卡、CUDA/TensorRT 的历史数据只作为来源基线，不冒充本分支在当前资源上的实测。GPU lookups 和物理板专属项目未在本轮复测。
+按系统逐步变得可观察的顺序阅读：
 
-## 源码结构
+1. **构建与启动**：先读 `porting.qemu/README.md`，再看 `porting.qemu/system/` 和 `porting.qemu/kernel/`。
+2. **内核基础**：在 `kernel/kernel/src/` 阅读进程、调度、内存、IPC、中断和系统调用。
+3. **用户态核心服务**：在 `system/basic/sys/` 阅读 `init`、`core`、`vfsd` 和文件系统服务。
+4. **机器边界**：在 `hardwares/*/kernel/` 和 `hardwares/*/system/` 阅读启动胶水、BSP、驱动和 rootfs 组合方式。
+5. **边缘计算**：在 `projects/kuda/` 阅读计算后端，在 `projects/llm/` 阅读推理路径。
+6. **把验证当作设计的一部分**：通过 `tools/edge/` 和各机器测试配方理解期望输出、负例和恢复。
+
+从上游继承的关键架构思想是：驱动和服务作为用户进程运行。把它们放在内核之外，使服务替换和故障恢复成为可以亲手验证的实验，而不是抽象口号。
+
+## 仓库结构
 
 ```text
-├── kernel/             # 内核核心、架构层、启动加载与内核侧库
-├── system/             # 基础用户态、GUI、网络、X 与平台构建规则
-├── hardwares/          # 各机器的内核、BSP、驱动、镜像与部署配方
-├── projects/           # KUDA、LLM、OpenCL、OpenGL、Vulkan、应用与媒体项目
-├── porting.qemu/       # 推荐的 AArch64/ARM QEMU 构建与运行入口
-├── tools/              # 构建、镜像和复验工具
-└── docs/               # 架构、项目约定与 wiki 文档
+├── kernel/             # 微内核核心、架构层、加载器与内核库
+├── system/             # 基础用户态、网络、GUI、X 与平台构建规则
+├── hardwares/          # 机器内核、BSP、驱动、镜像与部署配方
+├── projects/           # KUDA、LLM、OpenCL、OpenGL、Vulkan、应用与媒体
+├── porting.qemu/       # 推荐首先使用的 AArch64/ARM QEMU 构建启动流程
+├── tools/              # 镜像、构建、推理和验证工具
+└── docs/               # 架构说明、项目约定与 wiki 专题
 ```
 
-常用入口：
+## 验证边界
 
-- `kernel/kernel/src/`：调度、进程、IPC、MMU、IRQ 与系统调用。
-- `system/basic/sys/`：`init`、`core`、`vfsd` 和文件系统服务。
-- `hardwares/*/kernel/`：机器启动与 BSP。
-- `hardwares/*/system/`：驱动、用户服务、init 和 rootfs 配方。
-- `projects/llm/`：推理引擎、模型工具与 host/guest 测试。
-- `projects/kuda/`：计算后端与 CPU 模拟路径。
+- 本轮直接复验：AArch64 QEMU、x86 AHCI/NVMe 与启动矩阵、Linux host Qwen CPU 推理、macOS arm64 CPU 图形。
+- 本轮没有重新测量：物理板卡、CUDA/TensorRT 对比、GPU lookups，以及需要不可用硬件的目标。
+- 上游板卡和加速器数字仍是上游参照，不冒充 `ewokos-learn` 的新实测。
+- 历史 host 失败和未运行项目不会因为省略描述而变成通过。
 
-## 系统架构
+## 安全、上游与许可
 
-系统按以下层次组织：
+- 不提交真实 Wi-Fi 配置、SSH host key、固定私钥、用户凭据或云端连接信息。使用仓库中的网络配置示例，在本地注入秘密。
+- SSH host key 在首启生成或本地注入。包含内嵌固定测试密钥的可选 wolfSSL 测试目录未纳入本发布。
+- 第三方代码保留原许可证和来源说明，详见 `LICENSE` 及第三方目录中的许可文件。
+- 上游：**[https://github.com/MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**；原作者：**Misa.Z <misa.zhu@gmail.com>**。
+- 本学习快照：**[https://github.com/xinzhuwang-wxz/ewokos-learn](https://github.com/xinzhuwang-wxz/ewokos-learn)**。
 
-1. **内核与架构层**：内存、调度、中断、IPC、信号、SMP 和 syscall。
-2. **核心服务层**：`init`、`core`、`vfsd`、存储与设备服务。
-3. **机器层**：BSP、驱动、启动介质、控制台和部署脚本。
-4. **通用用户态**：shell、C 库、网络、显示、窗口系统与桌面应用。
-5. **计算与应用层**：KUDA、LLM、OpenCL、OpenGL、Vulkan 及其它 `projects` 应用。
-
-驱动和服务是普通用户进程，可以在退出后由替代实现重新注册。这个边界让内核保持较小，也让驱动修复和恢复可以独立验证。
-
-## 平台与能力边界
-
-当前源码覆盖：
-
-- ARM、AArch64、RISC-V 和 x86/x86_64；
-- QEMU、Raspberry Pi 家族、Qualcomm 8gen3、Jetson Orin Nano、x86 与多种嵌入式目标；
-- ext2/ext3、VFS、显示、输入、网络与动态加载等能力。
-
-不同平台的验证深度不同。本分支在现有资源下重点复验了：
-
-- AArch64 QEMU 启动与推理恢复；
-- x86 AHCI/NVMe 与启动矩阵；
-- Linux host 的 Qwen CPU 推理；
-- macOS arm64 host 的 CPU 图形路径。
-
-没有物理板卡的项目不写成板端通过；历史硬件结果请参考对应 wiki 和原始说明，不与本轮 QEMU/host 结果混用。
-
-## 安全与发布约定
-
-- 不提交真实 Wi-Fi 配置、SSH host key、固定私钥或用户凭据。
-- WLAN 使用 `network.json.example` / `wifi.network.json.example`，实际配置只在本地生成并忽略。
-- SSH host key 可通过首启生成或本地注入；注入文件不得进入源码仓库。
-- 发布快照只保留明确许可的字体和测试资产；wolfSSL 中含固定测试密钥的可选测试目录不纳入本发布。
-- 第三方代码保留原有许可证和来源说明。本项目不是 Linux 或其发行版的衍生版本。
-
-## 文档与许可
-
-- `docs/02-project.md`：构建、验收和性能测量约定。
-- `docs/wiki/`：系统架构、启动、驱动、GPU 与平台专题。
-- `AGENTS.md`：源码维护和验证约定。
-- `LICENSE`：主项目许可；各第三方目录同时保留其自身许可文件。
-
-原作者：Misa.Z <misa.zhu@gmail.com>
-
-欢迎围绕可复现构建、驱动、用户服务和边缘计算路径阅读、修改和验证。
+建议用本仓库一次修改一条可观察路径：构建、运行、核对输出，然后再测量。

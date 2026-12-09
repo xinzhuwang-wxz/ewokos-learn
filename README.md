@@ -1,77 +1,52 @@
-# EwokOS
+# ewokos-learn
 
 > **English** | [中文](README.zh.md)
 
-EwokOS is a lightweight microkernel operating system for edge computing and hands-on OS learning. It is not a Linux derivative: the kernel, user-space services, window system, and native `libewoksys` are implemented by the project, with portable third-party libraries integrated alongside them.
+**A learning-oriented EwokOS source tree with reproducible builds, measured optimizations, and observable failure recovery.**
 
-This repository is a cleaned, self-contained **plain source tree**. Both `hardwares/` and `projects/` are included directly, so no submodules, internal workspaces, or extra source bundles are required.
+This repository is based on **[MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**, created by **Misa.Z**. It is an independently maintained learning snapshot, not an upstream mirror or a replacement for the original project. For upstream development and the author's latest work, follow [the upstream EwokOS repository](https://github.com/MisaZhu/ewokos).
 
-## Contents
+## Why this repository exists
 
-- [Highlights](#highlights)
-- [Quick start](#quick-start)
-- [Reproducible checks](#reproducible-checks)
-- [Measured results](#measured-results)
-- [Source layout](#source-layout)
-- [Architecture](#architecture)
-- [Platform boundaries](#platform-boundaries)
-- [Security and distribution](#security-and-distribution)
-- [Documentation and license](#documentation-and-license)
+`ewokos-learn` turns an engineering optimization round into a source tree that can be read, built, and checked by someone else:
 
-## Highlights
+- **One complete checkout**: `hardwares/` and `projects/` are ordinary directories, not submodules. No internal worktree or separate source bundle is needed.
+- **Changes you can exercise**: storage hotplug and remount recovery, service restart, deterministic guest inference, and targeted performance work are exposed through real entry points.
+- **Numbers with boundaries**: measured A/B results include the carrier, correctness guards, and unmeasured cases instead of a universal performance claim.
+- **Source instead of process artifacts**: internal tickets, credentials, build images, cloud files, and bulky research evidence are not published.
 
-- **Microkernel plus composable user services**: scheduling, memory, interrupts, IPC, signals, and syscalls stay in the kernel; filesystems, networking, display, and most drivers run as user services.
-- **A complete system stack**: shell, VFS, ext2/ext3, an X-like desktop, networking, and ports for QEMU, x86, ARM, AArch64, and RISC-V.
-- **Edge-AI paths**: KUDA provides a CUDA-driver-API-compatible compute layer, while OpenCL, Vulkan, GLES2/EGL, and CPU fallbacks support heterogeneous targets.
-- **Real verification**: build and boot AArch64 images, run deterministic inference, reject invalid input, and recover in QEMU instead of merely presenting static code.
-- **Readable machine-centric builds**: each port exposes its own kernel, drivers, rootfs, and deployment recipes for incremental learning and experimentation.
+The microkernel architecture and broad platform support come from upstream EwokOS. This repository's focus is the additional cleanup, optimization, recovery, and learning path described below.
 
-## Quick start
+## Start with a verified loop
 
 ### Requirements
 
-For the AArch64 example:
+For the AArch64 QEMU example, install:
 
-- A POSIX build environment, `make`, and Python 3
+- `make`, Python 3, and a POSIX build environment
 - `aarch64-none-elf-gcc`
 - `qemu-system-aarch64`
-- `e2cp` and `e2fsck` (usually from e2tools/e2fsprogs)
+- `e2cp` and `e2fsck`, usually from e2tools/e2fsprogs
 
-Other machine ports use different cross toolchains; consult each target's `README` and `Makefile`.
+Other machine ports have their own toolchains and recipes.
 
-### Clone
+### Build and boot
 
 ```sh
 git clone https://github.com/xinzhuwang-wxz/ewokos-learn.git
 cd ewokos-learn
-```
 
-No `git submodule update` is needed.
-
-### Build and boot AArch64 virt
-
-```sh
 make -C porting.qemu/system x
 make -C porting.qemu/system sd
 make -C porting.qemu/kernel PAGE_SIZE=64k
 make -C porting.qemu/kernel run-headless PAGE_SIZE=64k
 ```
 
-`x` builds the userland, `sd` creates the ext3 root filesystem, and `kernel` builds the kernel. For terminal and GUI alternatives, see `porting.qemu/README.md`.
+No `git submodule update` is needed. See `porting.qemu/README.md` for terminal and GUI options.
 
-Inside the guest:
+### Run inference, reject errors, and recover
 
-```sh
-ls /
-cat /etc/passwd
-echo EWOK_OK
-```
-
-## Reproducible checks
-
-### Edge inference and recovery
-
-A fixed tiny GGUF, operator cubin, and expected token sequence are included; no large model download is needed. After building, run:
+The repository includes a tiny GGUF model, an operator cubin, and a reference token sequence, so this check needs no large model download:
 
 ```sh
 python3 tools/edge/run_edge202_guest.py \
@@ -80,108 +55,83 @@ python3 tools/edge/run_edge202_guest.py \
   --output-dir /tmp/ewokos-edge-check
 ```
 
-The guest performs one cold boot and checks:
+Use a new, nonexistent output directory. The runner performs one AArch64 cold boot and checks that:
 
-1. The fixed input produces `ids: 177 106 177`.
-2. Malformed and out-of-range tokens are rejected explicitly.
-3. An invalid model returns a clear error.
-4. Valid inference succeeds again afterwards.
-5. Logout completes and QEMU exits with status 0.
+1. Input `1,5,9` produces exactly `ids: 177 106 177`.
+2. Malformed input, token ID 256, and an invalid model each fail explicitly.
+3. The valid inference then succeeds again with the same token IDs.
+4. Logout completes and QEMU exits with status 0.
 
-Use a nonexistent output directory so stale results cannot mask a failure. For exported archives, the runner can read `.edge-source-revisions.txt` instead of requiring a `.git` directory.
+The machine-readable result is written to `/tmp/ewokos-edge-check/guest/result.json`. It records the source revision, model/cubin/image hashes, command output, and QEMU exit status. Archive builds can use `.edge-source-revisions.txt` when no `.git` directory is present.
 
-### Additional entry points
+## What changed in ewokos-learn
 
-- `tools/edge/run_qwen_cpu_perf.sh`: fixed-model, fixed-input, pinned-CPU A/A and A/B Qwen measurements.
-- `hardwares/x86/kernel/scripts/matrix_run.sh`: x86 BIOS/UEFI and IDE/AHCI boot matrix.
+| Area | Work in this snapshot | How to inspect it |
+|---|---|---|
+| Source organization | Consolidated the main, hardware, and projects trees into one plain Git repository | Clone normally; no submodule or hidden source dependency |
+| AArch64 edge AI | Added a deterministic model/cubin fixture and a guest runner covering success, bad input, bad model, and recovery | `tools/edge/run_edge202_guest.py` |
+| virtfs | Batched verified reads while retaining per-block content checks | `tools/edge/` virtfs entries and the measurements below |
+| CPU inference | Optimized the fixed Qwen CPU path without changing output IDs or bypassing load/prefill/RSS guards | `projects/llm/`, `tools/edge/run_qwen_cpu_perf.sh` |
+| Graphics | Reduced macgl CPU fragment time with paired pixel and RSS checks | `projects/opengl/` and its formal measurement tools |
+| Storage recovery | Fixed AHCI/NVMe boot-BAR restoration, bounded NVMe completion waits, and negative exit-status handling | `hardwares/x86/kernel/scripts/matrix_run.sh` and the x86 storage drivers |
+| Service recovery | Rechecked SSH restart, HTTP 400 recovery, and NFS absence/recovery | Existing network service and recovery entry points |
+| Code hygiene | Removed unused `kmalloc_vm/kfree_vm`; fixed an SDL signed-shift UB with byte-identical RGBA output | x86 kernel symbol table and the SDL alpha path |
+| Publication safety | Removed real wireless settings and fixed private keys; retained first-boot SSH host-key generation and license notices | Example network configs and `LICENSE` files |
 
-Other performance entry points can be reproduced from the corresponding machine and tool directories. No research-process output is bundled; the published repository contains source and necessary test assets only.
+This is a snapshot of a completed engineering round, not a promise that every upstream platform or feature has been retested.
 
 ## Measured results
 
-The following comparisons use the same carrier and configuration. Original A values are reused as published baselines; current B was rebuilt and measured. They are not claims of universal gains across other hardware.
+The original A values are preserved baselines; current B was rebuilt and measured under the frozen configurations. These results describe only the listed carriers.
 
-| Dimension | Original A | Current B | Result |
+| Dimension | Original A | ewokos-learn B | Result |
 |---|---:|---:|---|
 | virtfs verified 1 MiB reads | 7.691376 MiB/s | 14.604884 MiB/s | **+89.886%**, above the 2.106618 MiB/s noise band |
 | Qwen3-4B Q4_K_M, Linux x86_64 CPU | 0.147472 tok/s | 0.160300 tok/s | **+8.699%**; decode time **−8.002%** |
 | macgl CPU fragment, macOS arm64 | 326.338 ms | 247.372 ms | **−78.966 ms (24.198%)**, above the 75.324 ms noise band |
 
-Correctness guards also passed: per-block virtfs checks; Qwen output IDs, load/prefill/RSS and HTTP 400 recovery; macgl pair direction, paired benefit, RSS, and pixel comparisons.
+Correctness guards passed alongside the timings: virtfs block checks; Qwen output IDs, load/prefill/RSS, and HTTP recovery; macgl pair direction, paired benefit, RSS, and pixel comparisons.
 
-Additional delivery results:
+The final clean clone also passed the complete AArch64 boot → inference → error → recovery loop at source revision `0bd1f2b6`, with exact reference token IDs and QEMU exit status 0. Additional checks passed for AHCI/NVMe reinsert and remount, all seven x86 HDD boot cases, SSH/NFS/HTTP recovery, and x86 legacy-symbol removal.
 
-- AHCI/NVMe mount, read/write, sync, remount, removal errors, reinsert, and cold-boot readback; all seven x86 HDD boot cases pass.
-- Unused `kmalloc_vm/kfree_vm` code is removed, and those legacy symbols are absent from the current x86 kernel symbol table.
-- The SDL alpha signed-shift UB is fixed, with byte-identical RGBA output in all four checked cases.
+## A practical learning path
 
-Physical-board, CUDA/TensorRT, and GPU-lookup results remain historical references rather than new measurements in this delivery.
+Read the system in the same order in which it becomes observable:
 
-## Source layout
+1. **Build and boot**: `porting.qemu/README.md`, then `porting.qemu/system/` and `porting.qemu/kernel/`.
+2. **Kernel fundamentals**: `kernel/kernel/src/` for processes, scheduling, memory, IPC, interrupts, and syscalls.
+3. **User-space system services**: `system/basic/sys/` for `init`, `core`, `vfsd`, and filesystem services.
+4. **Machine boundaries**: `hardwares/*/kernel/` and `hardwares/*/system/` for boot glue, BSPs, drivers, and rootfs composition.
+5. **Edge compute**: `projects/kuda/` for compute backends and `projects/llm/` for inference.
+6. **Verification as part of the design**: `tools/edge/` and the machine test recipes for expected output, negative cases, and recovery.
+
+The key architectural idea inherited from EwokOS is that drivers and services are user processes. Keeping them outside the kernel makes service replacement and failure recovery concrete experiments rather than abstract claims.
+
+## Repository map
 
 ```text
-├── kernel/             # Kernel core, architectures, early loading, and kernel libraries
-├── system/             # Base userland, GUI, networking, X, and platform build rules
-├── hardwares/          # Machine kernels, BSPs, drivers, images, and deployment recipes
-├── projects/           # KUDA, LLM, OpenCL, OpenGL, Vulkan, applications, and media
-├── porting.qemu/       # Recommended AArch64/ARM QEMU build and boot flow
-├── tools/              # Build, image, and verification tools
-└── docs/               # Architecture, project conventions, and wiki documentation
+├── kernel/             # Microkernel core, architecture layers, loader, kernel libraries
+├── system/             # Base userland, networking, GUI, X, platform build rules
+├── hardwares/          # Machine kernels, BSPs, drivers, images, deployment recipes
+├── projects/           # KUDA, LLM, OpenCL, OpenGL, Vulkan, applications, media
+├── porting.qemu/       # Recommended first AArch64/ARM QEMU build and boot flow
+├── tools/              # Image, build, inference, and verification tools
+└── docs/               # Architecture notes, project conventions, and wiki topics
 ```
 
-Useful entry points:
+## Validation boundaries
 
-- `kernel/kernel/src/`: scheduler, processes, IPC, MMU, IRQ, and syscalls.
-- `system/basic/sys/`: `init`, `core`, `vfsd`, and filesystem services.
-- `hardwares/*/kernel/`: machine boot and BSP code.
-- `hardwares/*/system/`: drivers, user services, init, and rootfs recipes.
-- `projects/llm/`: inference engine, model tools, and host/guest tests.
-- `projects/kuda/`: compute backends and CPU simulation.
+- Directly rechecked here: AArch64 QEMU, x86 AHCI/NVMe and boot matrices, Linux host Qwen CPU inference, and macOS arm64 CPU graphics.
+- Not newly measured: physical boards, CUDA/TensorRT comparisons, GPU lookups, and targets requiring unavailable hardware.
+- Upstream board and accelerator figures remain upstream references; they are not presented as new `ewokos-learn` measurements.
+- Historical host failures or unrun cases are not converted into passes by omission.
 
-## Architecture
+## Security, upstream, and license
 
-The system is layered as follows:
+- Do not commit real Wi-Fi configuration, SSH host keys, fixed private keys, user credentials, or cloud connection details. Use the provided example network configuration and local secret injection.
+- SSH host keys are generated on first boot or injected locally. Optional wolfSSL test directories containing embedded fixed test keys are excluded from this publication.
+- Third-party code retains its original license and provenance notices. See `LICENSE` and the license files in third-party directories.
+- Upstream: **[https://github.com/MisaZhu/ewokos](https://github.com/MisaZhu/ewokos)**. Original author: **Misa.Z <misa.zhu@gmail.com>**.
+- This learning snapshot: **[https://github.com/xinzhuwang-wxz/ewokos-learn](https://github.com/xinzhuwang-wxz/ewokos-learn)**.
 
-1. **Kernel and architecture**: memory, scheduling, interrupts, IPC, signals, SMP, and syscalls.
-2. **Core services**: `init`, `core`, `vfsd`, storage, and device services.
-3. **Machine ports**: BSPs, drivers, boot media, consoles, and deployment scripts.
-4. **General userland**: shell, C library, networking, display, window system, and desktop applications.
-5. **Compute and applications**: KUDA, LLM, OpenCL, OpenGL, Vulkan, and other `projects` applications.
-
-Drivers and services are ordinary user processes and can be replaced by a new implementation after the old owner exits. This keeps the kernel small and makes independent driver recovery practical.
-
-## Platform boundaries
-
-The source covers:
-
-- ARM, AArch64, RISC-V, and x86/x86_64;
-- QEMU, Raspberry Pi families, Qualcomm 8gen3, Jetson Orin Nano, x86, and embedded targets;
-- ext2/ext3, VFS, display, input, networking, and dynamic loading.
-
-Validation depth differs by target. This delivery directly rechecked:
-
-- AArch64 QEMU startup and inference recovery;
-- x86 AHCI/NVMe and boot matrices;
-- Qwen CPU inference on a Linux host;
-- CPU graphics on macOS arm64.
-
-No physical-board result is claimed without board evidence. Historical hardware numbers belong to their original documents and are not mixed with this round's QEMU/host measurements.
-
-## Security and distribution
-
-- Real Wi-Fi settings, SSH host keys, fixed private keys, and user credentials are not committed.
-- WLAN uses `network.json.example` / `wifi.network.json.example`; real configuration is generated locally and ignored.
-- SSH host keys are generated on first boot or injected locally; injected key files never belong in the source repository.
-- Only fonts and test assets with clear redistribution permission are kept. Optional wolfSSL test directories containing embedded fixed test keys are excluded from this publication.
-- Third-party licenses and provenance notices are preserved. EwokOS is not a Linux distribution or a derivative of another OS.
-
-## Documentation and license
-
-- `docs/02-project.md`: build, validation, and performance-measurement conventions.
-- `docs/wiki/`: architecture, startup, drivers, GPU, and platform topics.
-- `AGENTS.md`: source-maintenance and verification conventions.
-- `LICENSE`: project license; third-party directories retain their own license files.
-
-Original author: Misa.Z <misa.zhu@gmail.com>
-
-Read, modify, and validate the build, driver, user-service, and edge-compute paths that interest you.
+Use this repository to learn by changing one observable path at a time: build it, run it, check the output, then measure again.
