@@ -1,0 +1,108 @@
+#!/usr/bin/env expect -f
+# 无效 ramdisk 不得借合法 HDD 掩盖；(0,0) 的合法 HDD 必须仍可启动。
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 300
+set VARIANT [file join $x86_artifacts ramdisk-input.iso]
+set ISO240 [file join $x86_artifacts ewokos240.iso]
+set MUTATOR [file join $x86_script_dir cd_input_mutate.py]
+set HDD_ARGS [list -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk,snapshot=on]
+set pass 0
+set fail 0
+
+if {![file exists ewokos.iso] || ![file exists kernel.hdd] || ![file exists $ISO240]} {
+    puts stderr "FAIL: 需要 ewokos.iso、合法 kernel.hdd 和证据目录中的 ewokos240.iso"
+    exit 1
+}
+
+proc stop_vm {} {
+    global qemu_pid qemu_monitor x86_script_dir qemu_spawn_id
+    if {$qemu_pid > 0} {
+        catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor quit}
+        if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+        catch {wait}
+        catch {close}
+        set qemu_pid -1
+    }
+    exec sleep 1
+}
+
+proc grepc {pat file} {
+    if {[catch {exec grep -ac -- $pat $file} n]} { return 0 }
+    return $n
+}
+
+proc run_reject {tag source expected mem firmware} {
+    global VARIANT HDD_ARGS pass fail qemu_spawn_id x86_artifacts
+    puts stderr "\n=== RAMDISK-REJECT $tag: 附合法 HDD ==="
+    qemu_init $tag
+    set args [list -accel tcg -M pc -m $mem -display none -no-reboot -no-shutdown \
+        -serial stdio -boot d -cdrom $source {*}$HDD_ARGS]
+    if {$firmware eq "uefi"} {
+        lappend args -drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on
+    }
+    if {[catch {qemu_spawn {*}$args} err]} {
+        puts stderr "FAIL: $tag spawn: $err"
+        incr fail
+        stop_vm
+        return
+    }
+    set spawn_id $qemu_spawn_id
+    qemu_expect $expected
+    qemu_expect {sd: ramdisk rejected; storage fallback disabled}
+    qemu_expect {loading init.*failed!}
+    set logf [file join $x86_artifacts $tag.log]
+    set bad 0
+    if {[grepc {sd: ramdisk .*active} $logf] > 0 || [grepc {login:} $logf] > 0} {
+        puts stderr "FAIL: $tag 激活 ramdisk 或借 HDD 登录"
+        set bad 1
+    }
+    if {[grepc {sd: nvme} $logf] > 0 || [grepc {sd: ide pos} $logf] > 0 || [grepc {sd: ahci} $logf] > 0} {
+        puts stderr "FAIL: $tag 进入合法 HDD 或其它存储 fallback"
+        set bad 1
+    }
+    stop_vm
+    if {$bad} {
+        incr fail
+    } else {
+        puts stderr "PASS: $tag ($expected + 合法 HDD 未掩盖)"
+        incr pass
+    }
+    log_file
+}
+
+proc run_valid_hdd {} {
+    global HDD_ARGS pass fail qemu_spawn_id x86_artifacts
+    set tag valid-hdd-no-ramdisk
+    puts stderr "\n=== RAMDISK-REJECT $tag: (0,0) 未提供 ==="
+    qemu_init $tag
+    if {[catch {qemu_spawn -accel tcg -M pc -m 512 -display none -no-reboot -no-shutdown \
+            -serial stdio -boot c {*}$HDD_ARGS} err]} {
+        puts stderr "FAIL: $tag spawn: $err"
+        incr fail
+        stop_vm
+        return
+    }
+    set spawn_id $qemu_spawn_id
+    qemu_login
+    qemu_run {cat /etc/passwd} {root:0:0:/home/root:/bin/shell}
+    set logf [file join $x86_artifacts $tag.log]
+    if {[grepc {ramdisk rejected} $logf] > 0 || [grepc {ramdisk .*active} $logf] > 0} {
+        stop_vm
+        qemu_fail "$tag 合法 HDD 被当作无效 ramdisk"
+    }
+    stop_vm
+    puts stderr "PASS: $tag (合法 HDD 登录并读取 /etc/passwd)"
+    incr pass
+    log_file
+}
+
+exec python3 $MUTATOR ewokos.iso $VARIANT zero-size >@ stdout 2>@ stdout
+run_reject zero-size $VARIANT {boot: ramdisk size rejected:} 512 bios
+exec python3 $MUTATOR ewokos.iso $VARIANT zero-base >@ stdout 2>@ stdout
+run_reject zero-base $VARIANT {boot: ramdisk base rejected:} 512 bios
+run_reject mapping-240 $ISO240 {boot: ramdisk mapping failed} 1024 uefi
+run_valid_hdd
+file delete -force $VARIANT
+puts stderr "\nRAMDISK_REJECT_SUMMARY PASS=$pass FAIL=$fail"
+exit [expr {$fail > 0}]

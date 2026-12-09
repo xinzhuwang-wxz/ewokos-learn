@@ -1,0 +1,38 @@
+#!/usr/bin/env expect -f
+# ewokos x86 启动流程自动化验证: 引导 -> login -> shell -> 命令
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 90
+set mode [lindex $argv 0]
+
+if {$mode eq "uefi"} {
+    set fw "-drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on"
+} elseif {$mode eq "bios"} {
+    set fw ""
+} else {
+    puts stderr "usage: boot_test.exp bios|uefi"
+    exit 1
+}
+if {![file exists kernel.hdd] || ($mode eq "uefi" && ![file exists boot/uefi/OVMF.fd])} {
+    puts stderr "FAIL: kernel.hdd 或 OVMF.fd 不存在"
+    exit 1
+}
+set args [list -M pc -m 512 -display none -no-reboot -no-shutdown -serial stdio \
+    -boot c -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk -usb]
+if {$mode eq "uefi"} {
+    set args [linsert $args 10 {*}$fw]
+}
+qemu_init boot-$mode
+qemu_spawn {*}$args
+set spawn_id $qemu_spawn_id
+qemu_login
+qemu_run {uname -a} {x86}
+puts "PASS: uname ok"
+qemu_run {ps} {ttyd|shell}
+puts "PASS: ps shows daemons"
+qemu_run {sysinfo} {mem|phy|cores}
+puts "PASS: sysinfo ok"
+qemu_run "echo UEFI-BOOT-OK-$mode" "UEFI-BOOT-OK-$mode"
+puts "PASS: shell echo roundtrip"
+puts "ALL-PASS: $mode boot flow complete (login+shell+commands)"
+qemu_finish

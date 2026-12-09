@@ -1,0 +1,22 @@
+#!/usr/bin/env expect -f
+# ewokos x86 兼容性矩阵启动测试
+# 用法: expect matrix_boot.exp <name>   (QEMU_ARGS 环境变量传入 qemu 参数)
+# 验证: 引导(含 UEFI Shell 回退) → 登录 → uname 报告 x86
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 120
+if {[info exists ::env(TIMEOUT)]} { set timeout $::env(TIMEOUT) }
+set name [lindex $argv 0]
+if {$name eq ""} { set name "test" }
+if {![info exists ::env(QEMU_ARGS)]} {
+    puts stderr "FAIL: QEMU_ARGS 未设置"
+    exit 1
+}
+qemu_init matrix-$name
+eval qemu_spawn {*}$::env(QEMU_ARGS)
+set spawn_id $qemu_spawn_id
+qemu_login
+qemu_run {uname -a} {x86}
+puts "RESULT $name: PASS (login+shell)"
+qemu_run "echo MATRIX-DONE-$name" "MATRIX-DONE-$name"
+qemu_finish

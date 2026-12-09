@@ -1,0 +1,62 @@
+#!/usr/bin/env expect -f
+# ewokos x86 ISO 回归: 同一份 ewokos.iso 两条引导路径
+#   UEFI (OVMF): BOOTX64.EFI 读 ISO9660 的 KERNEL.ELF + ROOTFS.IMG,
+#                rootfs 拷入内存盘 -> 完整启动 -> 登录 -> shell 命令回环
+#   BIOS (SeaBIOS): El Torito no-emulation 加载 KERNEL.IMG + ROOTFS.IMG,
+#                rootfs 拷入内存盘 -> 完整启动 -> 登录 -> shell 命令回环
+# 前置: make iso 产物 ewokos.iso 就绪; OVMF 用 boot/uefi/OVMF.fd
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 240
+
+if {![file exists ewokos.iso]} {
+    puts stderr "FAIL: ewokos.iso 不存在, 先 make iso"
+    exit 1
+}
+
+proc iso_spawn {args} {
+    qemu_spawn {*}$args
+}
+
+proc kill_vm {} {
+    global qemu_pid qemu_monitor x86_script_dir qemu_spawn_id
+    if {$qemu_pid > 0} {
+        catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor quit}
+        catch {exec kill -TERM $qemu_pid}
+        if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+        catch {wait}
+        catch {close}
+        set qemu_pid -1
+    }
+}
+
+# ---------- UEFI 路径: 完整启动 ----------
+qemu_init iso-uefi
+iso_spawn -accel tcg -M pc -m 1024 -display none \
+    -no-reboot -no-shutdown -serial stdio \
+    -boot d -cdrom ewokos.iso \
+    -drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on
+set spawn_id $qemu_spawn_id
+qemu_login
+puts stderr "=== ISO-UEFI logged in ==="
+qemu_run {ls /} {bin}
+puts stderr "PASS: UEFI: 内存盘 rootfs 根目录可读"
+qemu_run {echo ISO-UEFI-OK} {ISO-UEFI-OK}
+puts stderr "PASS: UEFI: shell echo 回环"
+kill_vm
+
+# ---------- BIOS 路径: no-emulation 内存盘完整启动 ----------
+log_file
+qemu_init iso-bios
+iso_spawn -accel tcg -M pc -m 512 -display none \
+    -no-reboot -no-shutdown -serial stdio \
+    -boot d -cdrom ewokos.iso
+set spawn_id $qemu_spawn_id
+qemu_login
+puts stderr "=== ISO-BIOS logged in ==="
+qemu_run {ls /} {bin}
+puts stderr "PASS: BIOS: 内存盘 rootfs 根目录可读"
+qemu_run {echo ISO-BIOS-OK} {ISO-BIOS-OK}
+puts stderr "PASS: BIOS: shell echo 回环"
+set spawn_id $qemu_spawn_id
+qemu_finish

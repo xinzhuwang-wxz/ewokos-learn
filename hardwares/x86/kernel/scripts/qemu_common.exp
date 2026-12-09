@@ -1,0 +1,152 @@
+set x86_script_dir [file dirname [info script]]
+set x86_kernel_dir [file normalize [file join $x86_script_dir ..]]
+if {[info exists ::env(EWOKOS_X86_KERNEL)]} {
+    set x86_kernel_dir [file normalize $::env(EWOKOS_X86_KERNEL)]
+}
+if {[info exists ::env(EWOKOS_X86_ARTIFACTS)]} {
+    set x86_artifacts [file normalize $::env(EWOKOS_X86_ARTIFACTS)]
+} else {
+    set x86_artifacts [file join $x86_kernel_dir build regression]
+}
+file mkdir $x86_artifacts
+
+proc qemu_init {scenario} {
+    global x86_artifacts x86_script_dir qemu_pid qemu_spawn_id qemu_monitor qemu_tag
+    set qemu_pid -1
+    set qemu_spawn_id ""
+    set qemu_tag "$scenario-[pid]"
+    set qemu_monitor [file join $x86_artifacts "$qemu_tag.sock"]
+    file delete -force $qemu_monitor
+    log_file -noappend [file join $x86_artifacts "$scenario.log"]
+}
+
+proc qemu_spawn {args} {
+    global x86_kernel_dir qemu_pid qemu_spawn_id qemu_monitor qemu_tag spawn_out
+    set qemu_binary qemu-system-x86_64
+    if {[info exists ::env(EWOKOS_X86_QEMU)]} {
+        set qemu_binary $::env(EWOKOS_X86_QEMU)
+    }
+    set command [list $qemu_binary -name "ewokos57-$qemu_tag" \
+        -monitor unix:$qemu_monitor,server=on,wait=off]
+    if {[info exists ::env(EWOKOS_X86_QEMU_BIOS)]} {
+        lappend command -L $::env(EWOKOS_X86_QEMU_BIOS)
+    }
+    set command [concat $command [concat {*}$args]]
+    puts "QEMU_COMMAND $command"
+    cd $x86_kernel_dir
+    spawn {*}$command
+    set qemu_spawn_id $spawn_id
+    set qemu_pid [exp_pid -i $qemu_spawn_id]
+    if {$qemu_pid <= 0} {
+        qemu_fail "could not track the QEMU process"
+    }
+}
+
+proc qemu_expect {pattern} {
+    global qemu_spawn_id
+    expect {
+        -i $qemu_spawn_id -re $pattern {}
+        -i $qemu_spawn_id timeout { qemu_fail "expected pattern: $pattern" }
+        -i $qemu_spawn_id eof { qemu_fail "QEMU exited before pattern: $pattern" }
+    }
+}
+
+proc qemu_run {command pattern} {
+    global qemu_spawn_id
+    send -i $qemu_spawn_id -- "$command\r"
+    qemu_expect $pattern
+}
+
+proc qemu_login {} {
+    global qemu_spawn_id
+    set shell_attempt 0
+    for {set attempt 0} {$attempt < 6} {incr attempt} {
+        expect {
+            -i $qemu_spawn_id -re "login:" { send -i $qemu_spawn_id -- "root\r" }
+            -i $qemu_spawn_id -re "password:" { send -i $qemu_spawn_id -- "root\r" }
+            -i $qemu_spawn_id -re ":/home/root" { return }
+            -i $qemu_spawn_id -re "to continue." { send -i $qemu_spawn_id -- "\r" }
+            -i $qemu_spawn_id -re "Shell>" {
+                incr shell_attempt
+                if {$shell_attempt % 2 == 1} {
+                    send -i $qemu_spawn_id -- "fs0:\\efi\\boot\\bootx64.efi\r"
+                } else {
+                    send -i $qemu_spawn_id -- "fs1:\\efi\\boot\\bootx64.efi\r"
+                }
+            }
+            -i $qemu_spawn_id timeout { qemu_fail "login did not complete" }
+            -i $qemu_spawn_id eof { qemu_fail "QEMU exited before login" }
+        }
+    }
+    qemu_fail "login did not complete"
+}
+
+proc qemu_hmp {command} {
+    global x86_script_dir qemu_monitor
+    if {[catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor $command \
+            >@ stdout 2>@ stdout} error]} {
+        qemu_fail "monitor command failed: $command: $error"
+    }
+}
+
+proc qemu_wait_eof {{seconds 5}} {
+    global qemu_pid qemu_spawn_id
+    set exited 0
+    set timeout $seconds
+    if {[catch {expect {
+        -i $qemu_spawn_id eof { set exited 1 }
+        timeout {}
+    }} error]} {
+        set early_wait [catch {wait -i $qemu_spawn_id -nowait} wait_result]
+        if {$early_wait == 0 && [llength $wait_result] > 0} {
+            return 1
+        }
+        if {[catch {exec kill -0 $qemu_pid}]} {
+            return 1
+        }
+        puts stderr "QEMU_EXPECT_RESULT $error"
+    }
+    return $exited
+}
+
+proc qemu_finish {{status 0}} {
+    global x86_script_dir qemu_pid qemu_spawn_id qemu_monitor
+    if {$qemu_pid > 0} {
+        set monitor_ok 0
+        for {set attempt 0} {$attempt < 10} {incr attempt} {
+            if {![catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor quit} error]} {
+                set monitor_ok 1
+                break
+            }
+            after 500
+        }
+        if {!$monitor_ok} {
+            puts stderr "QEMU_MONITOR_RESULT $error"
+            catch {exec kill -TERM $qemu_pid}
+            set status 1
+        }
+        set exited [qemu_wait_eof 5]
+        if {!$exited} {
+            catch {exec kill -TERM $qemu_pid}
+            set exited [qemu_wait_eof 2]
+        }
+        if {!$exited} {
+            catch {exec kill -KILL $qemu_pid}
+            set exited [qemu_wait_eof 2]
+        }
+        set wait_status [catch {wait -i $qemu_spawn_id -nowait} result]
+        puts stderr "QEMU_WAIT_RESULT $result"
+        if {$wait_status != 0 || !$exited} {
+            set status 1
+        } elseif {[llength $result] > 0 && [lindex $result end] != 0 && $status == 0} {
+            set status 1
+        }
+        file delete -force $qemu_monitor
+    }
+    exit $status
+}
+
+proc qemu_fail {message} {
+    puts stderr "FAIL: $message"
+    qemu_finish 1
+}

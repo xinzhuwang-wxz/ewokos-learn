@@ -1,0 +1,22 @@
+include ../../make.inc
+SYS_DIR=$(ewokos)/system
+include $(SYS_DIR)/platform/$(ARCH)/make.rule
+
+BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
+TARGET_DIR = $(BUILD_DIR)/rootfs
+
+LDFLAGS = -L $(BUILD_DIR)/lib
+
+CFLAGS += -I $(BUILD_DIR)/include
+
+CPUD_OBJS = $(ARCH)/cpud.o
+
+CPUD = $(TARGET_DIR)/drivers/raspi5/cpud
+
+$(CPUD): $(CPUD_OBJS) \
+		$(SDK_DIR)/lib/libewoksys.a \
+		$(SDK_DIR)/lib/libarch_bcm2712.a
+	$(LD) -Ttext=100 $(CPUD_OBJS) -o $(CPUD) $(LDFLAGS) -larch_bcm2712 $(EWOK_LIBC)
+
+clean:
+	rm -f $(CPUD_OBJS) $(CPUD)

@@ -1,0 +1,169 @@
+#!/usr/bin/env expect -f
+# BIOS-CD 畸形 ISO、INT13 短读、ramdisk 容量拒绝与恢复验收。
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 240
+set VARIANT [file join $x86_artifacts cd-input.iso]
+set MUTATOR [file join $x86_script_dir cd_input_mutate.py]
+set pass 0
+set fail 0
+
+if {![file exists ewokos.iso] || ![file exists boot/cd_short_dap.bin]} {
+    puts stderr "FAIL: 先 make iso 和 make cd-short-dap"
+    exit 1
+}
+
+proc stop_vm {} {
+    global qemu_pid qemu_monitor x86_script_dir qemu_spawn_id
+    if {$qemu_pid > 0} {
+        catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor quit}
+        if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+        catch {wait}
+        catch {close}
+        set qemu_pid -1
+    }
+    exec sleep 1
+}
+
+proc grepc {pat file} {
+    if {[catch {exec grep -ac -- $pat $file} n]} { return 0 }
+    return $n
+}
+
+proc make_case {case} {
+    global VARIANT MUTATOR
+    file delete -force $VARIANT
+    exec python3 $MUTATOR ewokos.iso $VARIANT $case >@ stdout 2>@ stdout
+}
+
+proc vga_text {tag} {
+    global qemu_monitor x86_script_dir
+    set out [exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor {xp /320bx 0xb8000} 2>@ stdout]
+    set cells {}
+    foreach line [split $out "\n"] {
+        if {[regexp {^[0-9a-f]+: (.*)$} $line -> values]} {
+            set cells [concat $cells [regexp -all -inline {0x[0-9a-fA-F][0-9a-fA-F]} $values]]
+        }
+    }
+    set text ""
+    for {set i 0} {$i < [llength $cells]} {incr i 2} {
+        scan [string range [lindex $cells $i] 2 3] %x ch
+        append text [format %c $ch]
+    }
+    return $text
+}
+
+proc run_reject {case expected} {
+    global VARIANT pass fail qemu_spawn_id x86_artifacts
+    puts stderr "\n=== CD-INPUT $case: $expected ==="
+    make_case $case
+    qemu_init $case
+    if {[catch {qemu_spawn -accel tcg -M pc -m 1024 -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom $VARIANT} err]} {
+        puts stderr "FAIL: $case spawn: $err"
+        incr fail
+        stop_vm
+        return
+    }
+    set spawn_id $qemu_spawn_id
+    if {$case eq "short-read"} {
+        after 20000
+    } elseif {$case eq "corrupt-kernel"} {
+        after 20000
+    } else {
+        after 3000
+    }
+    set text [vga_text $case]
+    set marker [string range $text 80 119]
+    puts stderr "CD_INPUT_VGA $case [string range $text 0 39] REF=$marker"
+    stop_vm
+    set matched [string match "${expected}*" $text]
+    if {$case eq "short-dap" && ![string match "DS*" $marker]} { set matched 0 }
+    if {$matched} {
+        puts stderr "PASS: $case ($expected)"
+        incr pass
+    } else {
+        puts stderr "FAIL: $case expected=$expected actual=[string range $text 0 39] REF=$marker"
+        incr fail
+    }
+    file delete -force $VARIANT
+    log_file
+}
+
+proc run_capacity_reject {} {
+    global VARIANT pass fail qemu_spawn_id x86_artifacts
+    set tag capacity-256
+    puts stderr "\n=== CD-INPUT $tag: 容量原因及禁止 fallback ==="
+    qemu_init $tag
+    if {[catch {qemu_spawn -accel tcg -M pc -m 256 -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom ewokos.iso} err]} {
+        puts stderr "FAIL: $tag spawn: $err"
+        incr fail
+        stop_vm
+        return
+    }
+    set spawn_id $qemu_spawn_id
+    qemu_expect {boot: ramdisk capacity rejected:}
+    qemu_expect {sd: ramdisk rejected; storage fallback disabled}
+    qemu_expect {loading init.*failed!}
+    set logf [file join $x86_artifacts $tag.log]
+    set bad 0
+    if {[grepc {sd: ramdisk .*active} $logf] > 0 || [grepc {login:} $logf] > 0} {
+        puts stderr "FAIL: $tag 激活 ramdisk 或进入登录"
+        set bad 1
+    }
+    if {[grepc {sd: nvme} $logf] > 0 || [grepc {sd: ide pos} $logf] > 0 || [grepc {sd: ahci} $logf] > 0} {
+        puts stderr "FAIL: $tag 进入无关存储 fallback"
+        set bad 1
+    }
+    stop_vm
+    if {$bad} {
+        incr fail
+    } else {
+        puts stderr "PASS: $tag (容量拒绝 + 无 ramdisk + 无存储 fallback)"
+        incr pass
+    }
+    log_file
+}
+
+proc run_recovery {} {
+    global VARIANT pass fail qemu_spawn_id x86_artifacts
+    set tag valid-recovery
+    puts stderr "\n=== CD-INPUT $tag: 恢复合法镜像和容量 ==="
+    make_case valid
+    qemu_init $tag
+    if {[catch {qemu_spawn -accel tcg -M pc -m 512 -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom $VARIANT} err]} {
+        puts stderr "FAIL: $tag spawn: $err"
+        incr fail
+        stop_vm
+        return
+    }
+    set spawn_id $qemu_spawn_id
+    qemu_login
+    qemu_run {ls /drivers/x86} {vgacond}
+    qemu_run {cat /etc/passwd} {root:0:0:/home/root:/bin/shell}
+    set logf [file join $x86_artifacts $tag.log]
+    if {[grepc {sd: ramdisk 192MB@10000000 active} $logf] != 1} {
+        stop_vm
+        qemu_fail "$tag 未恢复唯一 ramdisk"
+    }
+    stop_vm
+    file delete -force $VARIANT
+    puts stderr "PASS: $tag (合法 ISO + 512MiB + 登录 + 文件读取)"
+    incr pass
+    log_file
+}
+
+run_reject missing-type E:PVD-TYPE
+run_reject bad-id E:PVD-ID
+run_reject bad-version E:PVD-VERSION
+run_reject corrupt-kernel E:I
+run_reject short-read E:CD-READ
+# 独立参考DAP载体返回 CF=0、count 1->0，并在第二行 VGA 留下 DS。
+run_reject short-dap E:CD-SHORT
+run_capacity_reject
+run_recovery
+file delete -force $VARIANT
+puts stderr "\nCD_INPUT_SUMMARY PASS=$pass FAIL=$fail"
+exit [expr {$fail > 0}]

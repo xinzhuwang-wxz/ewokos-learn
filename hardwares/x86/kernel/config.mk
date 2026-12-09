@@ -1,0 +1,11 @@
+ifeq ($(ARCH),)
+ARCH = x86
+endif
+
+ARCH_VER = x64
+QEMU_MACHINE = pc
+QEMU_SMP_CORES ?= 4
+
+LOAD_ADDRESS = 0x00100000
+
+SMP=yes

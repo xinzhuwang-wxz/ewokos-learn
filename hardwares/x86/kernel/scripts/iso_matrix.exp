@@ -1,0 +1,153 @@
+#!/usr/bin/env expect -f
+# ewokos x86 ISO 硬件矩阵回归: 同一份 ewokos.iso × 硬件配置组合
+#
+#   BIOS 流: SeaBIOS El Torito no-emulation + 内存盘 rootfs
+#           验收 bootinfo v3 ramdisk 行 + 登录 + shell echo 回环
+#   UEFI 流: OVMF + 内存盘 rootfs, 完整启动
+#           验收: bootinfo v3 ramdisk 行 + 登录 + shell echo 回环
+#
+# 用法: expect scripts/iso_matrix.exp bios|uefi
+# 前置: make iso 产物 ewokos.iso 就绪; 结果写 EWOKOS_X86_ARTIFACTS/<tag>.log
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 300
+
+if {![file exists ewokos.iso]} {
+    puts stderr "FAIL: ewokos.iso 不存在, 先 make iso"
+    exit 1
+}
+# UEFI/BIOS 共用的 U 盘仿真: 空白数据盘 (ramdisk 存在时必须被忽略)
+set BLANK [file join $x86_artifacts blank1g.img]
+if {![file exists $BLANK]} {
+    set blank_fd [open $BLANK w]
+    seek $blank_fd 1073741823
+    puts -nonewline $blank_fd "\0"
+    close $blank_fd
+}
+
+set USB_ARGS {-usb -device usb-kbd,port=1,usb_version=1 -device usb-mouse,port=2,usb_version=1}
+set OVMF boot/uefi/OVMF.fd
+set pass 0
+set fail 0
+
+proc iso_spawn {args} {
+    qemu_spawn {*}$args
+}
+
+proc kill_vm {tag} {
+    global qemu_pid qemu_monitor x86_script_dir qemu_spawn_id
+    if {$qemu_pid > 0} {
+        catch {exec python3 [file join $x86_script_dir hmp.py] $qemu_monitor quit}
+        catch {exec kill -TERM $qemu_pid}
+        if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+        catch {wait}
+        catch {close}
+        set qemu_pid -1
+    }
+    exec sleep 2
+}
+
+# grep -c 包装: 计数 0 时 grep 退出码非 0, exec 会抛错, 这里归一为 0/1
+proc grepc {pat file} {
+    global qemu_spawn_id
+    if {[catch {exec grep -ac -- $pat $file} n]} {
+        if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+        return 0
+    }
+    if {[info exists qemu_spawn_id]} { set spawn_id $qemu_spawn_id }
+    return $n
+}
+
+proc verify_ramdisk_boot {tag} {
+    global x86_artifacts x86_kernel_dir
+    set timeout 420
+    qemu_login
+    set rootfs_mb [expr {[file size [file join $x86_kernel_dir .. system root_x86.img]] / 1048576}]
+    if {[grepc "ramdisk ${rootfs_mb}MB@" [file join $x86_artifacts $tag.log]] < 1} {
+        qemu_fail "$tag 未见 bootinfo v3 ramdisk 行"
+    }
+    qemu_run {ls /drivers/x86} {vgacond}
+    qemu_run "echo ISO-MATRIX-$tag-OK" "ISO-MATRIX-$tag-OK"
+}
+
+proc run_bios {tag margs} {
+    global USB_ARGS pass fail qemu_spawn_id
+    puts stderr "\n=== BIOS $tag ==="
+    qemu_init $tag
+    if {[catch {iso_spawn -accel tcg -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom ewokos.iso \
+            {*}$USB_ARGS {*}$margs} err]} {
+        puts stderr "FAIL: $tag spawn: $err"; incr fail; kill_vm $tag; log_file; return
+    }
+    set spawn_id $qemu_spawn_id
+    verify_ramdisk_boot $tag
+    kill_vm $tag
+    puts stderr "PASS: $tag (ramdisk + 登录 + 文件读取 + shell 回环)"
+    incr pass
+    log_file
+}
+
+proc run_bios_lowmem {tag margs} {
+    global USB_ARGS pass fail x86_artifacts qemu_spawn_id
+    puts stderr "\n=== BIOS $tag: 容量不足必须拒绝 ramdisk ==="
+    qemu_init $tag
+    if {[catch {iso_spawn -accel tcg -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom ewokos.iso \
+            {*}$USB_ARGS {*}$margs} err]} {
+        puts stderr "FAIL: $tag spawn: $err"; incr fail; kill_vm $tag; log_file; return
+    }
+    set spawn_id $qemu_spawn_id
+    set timeout 240
+    expect {
+        -i $qemu_spawn_id -re "loading init.*failed!" {}
+        -i $qemu_spawn_id -re "login:" { qemu_fail "$tag 容量不足却完整启动" }
+        -i $qemu_spawn_id timeout { qemu_fail "$tag 未明确拒绝超出内存的 ramdisk" }
+        -i $qemu_spawn_id eof { qemu_fail "$tag QEMU 提前退出" }
+    }
+    set logf [file join $x86_artifacts $tag.log]
+    if {[grepc "ramdisk .*active" $logf] > 0 || [grepc "login:" $logf] > 0} {
+        kill_vm $tag
+        qemu_fail "$tag 容量不足时不应接受 ramdisk"
+    }
+    kill_vm $tag
+    puts stderr "PASS: $tag (192MiB rootfs 超出小内存容量时明确拒绝)"
+    incr pass
+    log_file
+}
+
+proc run_uefi {tag margs} {
+    global USB_ARGS OVMF pass fail qemu_spawn_id
+    puts stderr "\n=== UEFI $tag ==="
+    qemu_init $tag
+    if {[catch {iso_spawn -accel tcg -display none \
+            -no-reboot -no-shutdown -serial stdio -boot d -cdrom ewokos.iso \
+            {*}$USB_ARGS -drive if=pflash,format=raw,file=$OVMF,readonly=on {*}$margs} err]} {
+        puts stderr "FAIL: $tag spawn: $err"; incr fail; kill_vm $tag; log_file; return
+    }
+    set spawn_id $qemu_spawn_id
+    verify_ramdisk_boot $tag
+    kill_vm $tag
+    puts stderr "PASS: $tag (ramdisk + 登录 + 文件读取 + shell 回环)"
+    incr pass
+    log_file
+}
+
+switch [lindex $argv 0] {
+    bios {
+        run_bios bios-pc-512       {-M pc -m 512}
+        run_bios bios-q35-512      {-M q35 -m 512}
+        run_bios_lowmem bios-pc-256       {-M pc -m 256}
+    }
+    uefi {
+        run_uefi uefi-pc-1024      {-M pc -m 1024}
+        run_uefi uefi-pc-1024-smp4 {-M pc -m 1024 -smp 4}
+        run_uefi uefi-pc-512       {-M pc -m 512}
+        run_uefi uefi-pc-1024-idisk [list -M pc -m 1024 -drive file=$BLANK,format=raw,if=ide,index=1,media=disk]
+        run_uefi uefi-q35-1024     {-M q35 -m 1024}
+        run_uefi uefi-q35-1024-ahcidisk [list -M q35 -m 1024 -drive if=none,id=hd0,file=$BLANK,format=raw -device ich9-ahci,id=ahci0 -device ide-hd,drive=hd0,bus=ahci0.0]
+    }
+    default { puts stderr "usage: expect scripts/iso_matrix.exp bios|uefi"; exit 1 }
+}
+
+puts stderr "\n=== ISO 矩阵 [lindex $argv 0] 结束: $pass PASS / $fail FAIL ==="
+exit [expr {$fail > 0}]

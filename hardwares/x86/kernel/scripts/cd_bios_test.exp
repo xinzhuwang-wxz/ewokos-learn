@@ -1,0 +1,40 @@
+#!/usr/bin/env expect -f
+# ewokos x86 BIOS-CD 引导回归: El Torito no-emulation (Linux live ISO 同款)
+# stage-1 -> INT13h CD 扩展读 -> KERNEL.IMG (0x100000) + ROOTFS.IMG
+# (0x10000000 内存盘) -> bootinfo v3 -> 完整启动到登录 (无 hd-emulation)
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 200
+if {![file exists ewokos.iso]} {
+    puts "FAIL: ewokos.iso 不存在, 先 make iso"
+    exit 1
+}
+
+proc iso_spawn {args} {
+    qemu_spawn {*}$args
+}
+
+qemu_init cd-bios
+iso_spawn -accel tcg -M pc -m 1024 -display none \
+    -no-reboot -no-shutdown -serial stdio \
+    -boot d -cdrom ewokos.iso
+set spawn_id $qemu_spawn_id
+qemu_login
+set boot_log [file join $x86_artifacts cd-bios.log]
+if {[catch {exec grep -ac "ramdisk 192MB@10000000 active" $boot_log} count] || $count != 1} {
+    qemu_fail "BIOS-CD 未见唯一的 192MiB ramdisk active 行"
+}
+if {![catch {exec grep -ac "data abort" $boot_log} count] && $count != 0} {
+    qemu_fail "BIOS-CD 启动出现 data abort"
+}
+puts "=== BIOS-CD logged in ==="
+qemu_run {ls /drivers/x86} {vgacond}
+puts "PASS: BIOS-CD 完整启动 (内存盘 rootfs + vgacond)"
+qemu_run {echo BIOS-CD-OK} {BIOS-CD-OK}
+puts "PASS: BIOS-CD shell echo 回环"
+qemu_hmp "screendump [file join $x86_artifacts cd-bios.ppm]"
+puts "PASS: BIOS-CD framebuffer 截图已保存"
+qemu_run {exit} {login:}
+puts "PASS: BIOS-CD 退出 shell 回到 login"
+set spawn_id $qemu_spawn_id
+qemu_finish

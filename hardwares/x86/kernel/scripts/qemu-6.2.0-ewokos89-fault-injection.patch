@@ -1,0 +1,162 @@
+--- a/hw/usb/core.c
++++ b/hw/usb/core.c
+@@ -400,6 +400,19 @@
+         }
+     } else {
+         /* data pipe */
++        uint32_t *stall = p->pid == USB_TOKEN_IN ?
++            &dev->ewokos89_stall_in : &dev->ewokos89_stall_out;
++        if (*stall > 0) {
++            uint32_t *fired = p->pid == USB_TOKEN_IN ?
++                &dev->ewokos89_stall_in_fired : &dev->ewokos89_stall_out_fired;
++            *fired = 1;
++            usb_ep_set_halted(dev, p->pid, p->ep->nr, true);
++            p->actual_length = 0;
++            p->status = USB_RET_STALL;
++            fprintf(stderr, "EWOKOS89_STALL addr=%u ep=%u pid=%d status=%d\n",
++                    dev->addr, p->ep->nr, p->pid, p->status);
++            return;
++        }
+         if (!nak) {
+             usb_pcap_data(p, true);
+         }
+--- a/hw/usb/bus.c
++++ b/hw/usb/bus.c
+@@ -732,13 +732,39 @@
+     } else {
+         usb_device_detach(dev);
+     }
++}
++
++static bool usb_get_ewokos89_stall_in(Object *obj, Error **errp)
++{
++    return USB_DEVICE(obj)->ewokos89_stall_in != 0;
++}
++
++static void usb_set_ewokos89_stall_in(Object *obj, bool value, Error **errp)
++{
++    USB_DEVICE(obj)->ewokos89_stall_in = value;
++}
++
++static bool usb_get_ewokos89_stall_out(Object *obj, Error **errp)
++{
++    return USB_DEVICE(obj)->ewokos89_stall_out != 0;
+ }
+ 
++static void usb_set_ewokos89_stall_out(Object *obj, bool value, Error **errp)
++{
++    USB_DEVICE(obj)->ewokos89_stall_out = value;
++}
++
+ static void usb_device_instance_init(Object *obj)
+ {
+     USBDevice *dev = USB_DEVICE(obj);
+     USBDeviceClass *klass = USB_DEVICE_GET_CLASS(dev);
+ 
++    object_property_add_bool(obj, "x-ewokos89-stall-in",
++                             usb_get_ewokos89_stall_in,
++                             usb_set_ewokos89_stall_in);
++    object_property_add_bool(obj, "x-ewokos89-stall-out",
++                             usb_get_ewokos89_stall_out,
++                             usb_set_ewokos89_stall_out);
+     if (klass->attached_settable) {
+         object_property_add_bool(obj, "attached",
+                                  usb_get_attached, usb_set_attached);
+--- a/include/hw/usb.h
++++ b/include/hw/usb.h
+@@ -233,6 +233,10 @@
+ 
+     char *pcap_filename;
+     FILE *pcap;
++    uint32_t ewokos89_stall_in;
++    uint32_t ewokos89_stall_out;
++    uint32_t ewokos89_stall_in_fired;
++    uint32_t ewokos89_stall_out_fired;
+ 
+     /* Actual connected speed */
+     int speed;
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -2862,6 +2862,15 @@
+         ret = xhci->usbcmd;
+         break;
+     case 0x04: /* USBSTS */
++        if (xhci->ewokos89_hse || xhci->ewokos89_hce) {
++            uint32_t fault = xhci->ewokos89_hse ? USBSTS_HSE : USBSTS_HCE;
++            xhci->ewokos89_hse = false;
++            xhci->ewokos89_hce = false;
++            xhci->usbcmd &= ~USBCMD_RS;
++            xhci->usbsts |= USBSTS_HCH | fault;
++            fprintf(stderr, "EWOKOS89_FATAL usbsts=%08x fault=%s\n",
++                    xhci->usbsts, fault == USBSTS_HSE ? "HSE" : "HCE");
++        }
+         ret = xhci->usbsts;
+         break;
+     case 0x08: /* PAGESIZE */
+@@ -3276,11 +3285,35 @@
+     .wakeup_endpoint = xhci_wakeup_endpoint,
+ };
+ 
++static bool xhci_get_ewokos89_hse(Object *obj, Error **errp)
++{
++    return XHCI(obj)->ewokos89_hse;
++}
++
++static void xhci_set_ewokos89_hse(Object *obj, bool value, Error **errp)
++{
++    XHCI(obj)->ewokos89_hse = value;
++}
++
++static bool xhci_get_ewokos89_hce(Object *obj, Error **errp)
++{
++    return XHCI(obj)->ewokos89_hce;
++}
++
++static void xhci_set_ewokos89_hce(Object *obj, bool value, Error **errp)
++{
++    XHCI(obj)->ewokos89_hce = value;
++}
++
+ static void usb_xhci_init(XHCIState *xhci)
+ {
+     XHCIPort *port;
+     unsigned int i, usbports, speedmask;
+ 
++    object_property_add_bool(OBJECT(xhci), "x-ewokos89-hse",
++                             xhci_get_ewokos89_hse, xhci_set_ewokos89_hse);
++    object_property_add_bool(OBJECT(xhci), "x-ewokos89-hce",
++                             xhci_get_ewokos89_hce, xhci_set_ewokos89_hce);
+     xhci->usbsts = USBSTS_HCH;
+ 
+     if (xhci->numports_2 > XHCI_MAXPORTS_2) {
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -193,6 +193,8 @@
+     uint32_t numslots;
+     uint32_t flags;
+     uint32_t max_pstreams_mask;
++    bool ewokos89_hse;
++    bool ewokos89_hce;
+     void (*intr_update)(XHCIState *s, int n, bool enable);
+     bool (*intr_raise)(XHCIState *s, int n, bool level);
+     DeviceState *hostOpaque;
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -585,6 +585,17 @@
+     }
+ 
+     switch (request) {
++    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
++        if (value != 0 || index != 0x81) {
++            goto fail;
++        }
++        if (dev->ewokos89_stall_in_fired) {
++            dev->ewokos89_stall_in = 0;
++            dev->ewokos89_stall_in_fired = 0;
++            fprintf(stderr, "EWOKOS89_CLEAR_HALT addr=%u ep=1\n", dev->addr);
++        }
++        usb_ep_set_halted(dev, USB_TOKEN_IN, 1, 0);
++        break;
+         /* hid specific requests */
+     case InterfaceRequest | USB_REQ_GET_DESCRIPTOR:
+         switch (value >> 8) {

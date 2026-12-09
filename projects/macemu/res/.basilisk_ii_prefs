@@ -1,0 +1,16 @@
+cpu        68040
+fpu        true
+ramsize    33554432
+32bit      true
+
+nocdrom false
+nosound false
+
+frameskip 0
+screen win/640/480/16
+modelid   14
+
+ether slirp
+
+hidpi false
+fullscreen  true

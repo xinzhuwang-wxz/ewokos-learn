@@ -1,0 +1,74 @@
+#!/usr/bin/env expect -f
+# ewokos x86 GRUB chainload 回归: 第三方引导器引导 ISO
+#
+# GRUB 2.14-5 救援 CD 引导 -> set root=(hd0) -> chainloader +1 -> boot
+#   -> bios_boot.S INT13h 读内核 -> 内核 banner (串口验证)
+#
+# 注意: GRUB 2.14 的 chainloader 传给 DL 的是 GRUB 自己的引导盘号(救援
+# CD = 0xE0), 必须先 `set root=(hd0)` 让它拿到目标盘的 BIOS 盘号 (0x80),
+# 否则引导扇区会在错误的盘上读内核并以入口魔数不符停机 (hang32)。
+#
+# 前置: make iso 产物 ewokos.iso; GRUB 救援镜像 (本目录, 约 3MB):
+#   curl -O https://deb.debian.org/debian/pool/main/g/grub2/grub-rescue-pc_2.14-5_amd64.deb
+#   ar x grub-rescue-pc_2.14-5_amd64.deb data.tar.xz \
+#     && tar xf data.tar.xz ./usr/lib/grub-rescue/grub-rescue-cdrom.iso \
+#     && mv usr/lib/grub-rescue/grub-rescue-cdrom.iso .
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 60
+
+if {![file exists ewokos.iso]} {
+    puts "FAIL: ewokos.iso 不存在, 先 make iso"
+    exit 1
+}
+if {![file exists grub-rescue-cdrom.iso]} {
+    puts "FAIL: grub-rescue-cdrom.iso 不存在, 按脚本头部的说明下载"
+    exit 1
+}
+set expected_sha "15b0a16f3b1870533885a6b1ee8b865152600781e3635bc82ee836912bb17918"
+set actual_sha [exec python3 -c {import hashlib; print(hashlib.sha256(open("grub-rescue-cdrom.iso", "rb").read()).hexdigest())}]
+if {$actual_sha ne $expected_sha} {
+    puts "FAIL: GRUB 2.14-5 rescue SHA-256 不符: $actual_sha"
+    exit 1
+}
+puts "GRUB rescue 2.14-5 SHA-256 $actual_sha"
+
+proc iso_spawn {args} {
+    qemu_spawn {*}$args
+}
+
+qemu_init grub
+iso_spawn -accel tcg -M pc -m 512 -display none \
+    -no-reboot -no-shutdown -serial stdio \
+    -boot d -cdrom grub-rescue-cdrom.iso \
+    -drive file=ewokos.iso,format=raw,if=ide,index=0,media=disk,snapshot=on
+set spawn_id $qemu_spawn_id
+
+# GRUB 救援镜像进菜单 (16s 自动引导), 按 c 进命令行
+sleep 8
+if {[catch {exec python3 [file join $x86_script_dir sendkey_seq.py] $qemu_monitor "c"} error]} {
+    qemu_fail "GRUB command-line injection failed: $error"
+}
+set spawn_id $qemu_spawn_id
+sleep 1
+# 输入走 VGA 盲打 (GRUB 救援镜像无串口终端模块); 结果经内核串口验证
+if {[catch {exec python3 [file join $x86_script_dir sendkey_seq.py] $qemu_monitor "set root=(hd0)" --ret} error]} {
+    qemu_fail "GRUB set-root injection failed: $error"
+}
+set spawn_id $qemu_spawn_id
+sleep 1
+if {[catch {exec python3 [file join $x86_script_dir sendkey_seq.py] $qemu_monitor "chainloader +1" --ret} error]} {
+    qemu_fail "GRUB chainloader injection failed: $error"
+}
+set spawn_id $qemu_spawn_id
+sleep 1
+if {[catch {exec python3 [file join $x86_script_dir sendkey_seq.py] $qemu_monitor "boot" --ret} error]} {
+    qemu_fail "GRUB boot injection failed: $error"
+}
+set spawn_id $qemu_spawn_id
+
+set timeout 180
+qemu_expect "=== ewokos booting ==="
+puts "PASS: GRUB chainload 引导 ewokos.iso MBR, 内核启动"
+set spawn_id $qemu_spawn_id
+qemu_finish

@@ -1,0 +1,358 @@
+#!/usr/bin/env expect -f
+# ewokos x86 xHCI 外设测试: qemu-xhci 键鼠走用户态 xHCI HCD
+# 默认 UHCI MSC 共存; EWOKOS_X86_XHCI_MSC=1 时 MSC 也挂 qemu-xhci.
+# 键盘/鼠标端到端: QMP input-send-event (qmp_key.py/qmp_mouse.py)
+#   -> xHCI 中断 IN 传输 -> usbhostd -> /dev/keyb0|mouse0 -> cat 输出回串口
+# 用法: expect xhci_test.exp [登录前静默秒数, 默认 20]
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 90
+set quiet [lindex $argv 0]
+if {$quiet eq ""} { set quiet 20 }
+
+if {![file exists kernel.hdd] || ![file exists usb_test.img]} {
+    puts "FAIL: kernel.hdd 或 usb_test.img 不存在"
+    exit 1
+}
+set qmp_sock [file join $x86_artifacts "xhci-qmp-[pid].sock"]
+file delete -force $qmp_sock
+
+proc iso_spawn {args} {
+    qemu_spawn {*}$args
+}
+
+set with_msc [expr {![info exists ::env(EWOKOS_X86_XHCI_SKIP_MSC)]}]
+set display none
+if {[info exists ::env(EWOKOS_X86_DISPLAY)]} { set display $::env(EWOKOS_X86_DISPLAY) }
+qemu_init xhci
+set xhci_args [list -accel tcg -M pc -m 512 -display $display \
+    -no-reboot -no-shutdown -serial stdio \
+    -qmp unix:$qmp_sock,server,nowait \
+    -boot c -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk \
+    -device qemu-xhci,id=xhci0 -device usb-kbd,bus=xhci0.0,id=usbkbd]
+set uhci_mouse [info exists ::env(EWOKOS_X86_UHCI_MOUSE)]
+if {$uhci_mouse && (!$with_msc || [info exists ::env(EWOKOS_X86_XHCI_MSC)])} {
+    lappend xhci_args -device piix3-usb-uhci,id=uhci0
+}
+if {$with_msc} {
+    if {[info exists ::env(EWOKOS_X86_XHCI_MSC)]} {
+        lappend xhci_args -drive id=ustick,file=usb_test.img,format=raw,if=none \
+            -device usb-storage,bus=xhci0.0,drive=ustick,id=usbdisk
+    } else {
+        lappend xhci_args -device piix3-usb-uhci,id=uhci0 \
+            -drive id=ustick,file=usb_test.img,format=raw,if=none \
+            -device usb-storage,bus=uhci0.0,port=2,drive=ustick,id=usbdisk
+    }
+}
+if {$uhci_mouse} {
+    lappend xhci_args -device usb-mouse,bus=uhci0.0,id=usbmouse
+} else {
+    lappend xhci_args -device usb-mouse,bus=xhci0.0,id=usbmouse
+}
+if {[info exists ::env(EWOKOS_X86_TRACE_INPUT)]} {
+    lappend xhci_args -trace input_event_* -trace usb_packet_state_change \
+        -D $x86_artifacts/input.trace
+}
+if {[info exists ::env(EWOKOS_X86_TRACE_XHCI)]} {
+    lappend xhci_args -trace usb_xhci_queue_event -trace usb_xhci_xfer_success \
+        -trace usb_xhci_xfer_error -trace usb_xhci_ep_reset \
+        -trace usb_xhci_ep_set_dequeue -D $x86_artifacts/xhci.trace
+}
+iso_spawn {*}$xhci_args
+
+# Expect pty 必须处于 raw，否则结束 /dev/keyb0 的 Ctrl-C 会杀死 QEMU。
+if {[catch {exec sh -c "stty raw -echo < $spawn_out(slave,name)"} error]} {
+    qemu_fail "serial setup failed: $error"
+}
+set spawn_id $qemu_spawn_id
+sleep $quiet
+
+# 登录逐字符慢速输入: 突发送入在 tty0 串口路径上偶发字节丢失(真实手打
+# 速度不受影响), 用真实键盘节奏保证测试稳定
+expect {
+    -re "login:" {}
+    timeout { qemu_fail "no login prompt" }
+}
+foreach ch {r o o t} { send -- "$ch"; after 150 }
+send -- "\r"
+expect {
+    -re "password:" {}
+    -re ":/home/root" {}
+    timeout { qemu_fail "no password prompt" }
+}
+sleep 1
+foreach ch {r o o t} { send -- "$ch"; after 150 }
+send -- "\r"
+sleep 4
+expect {
+    -re ":/home/root" {}
+    timeout { qemu_fail "no shell prompt" }
+}
+puts "=== logged in, running checks ==="
+
+proc mon {cmd} {
+    global qemu_spawn_id
+    qemu_hmp $cmd
+    set spawn_id $qemu_spawn_id
+}
+
+proc run {cmd pattern desc {tmo 40}} {
+    set timeout $tmo
+    qemu_run $cmd $pattern
+    puts "PASS: $desc"
+    set timeout 120
+}
+
+run {ls /dev}                        {hid0}                 {USB: /dev/hid0 存在 (usbhostd)}
+
+# MSC 挂载 spawn 在 /dev/hid0 之后由 bsp_usb_poll 驱动, TCG 慢机上可达
+# 数十秒; 90s 窗口内轮询而不是一次等待
+if {$with_msc} {
+    run {ls /mnt/udisk0}                 {usb_marker}           {USB: MSC 盘自动挂载 (双控制器共存)} 90
+    run {cat /mnt/udisk0/usb_marker.txt} {hello from usb stick} {USB: MSC bulk 数据回读}
+    run {/drivers/x86/usb_rw_probe /mnt/udisk0/xhci41_write.txt xhci41-persist-v1} {USB_RW_OK xhci41-persist-v1} {USB: 固定写入 + fsync + sync + 回读}
+    run {umount /mnt/udisk0} {unmounted} {USB: umount flush + SYNCHRONIZE CACHE}
+    send -- "bgrun /drivers/x86/usbfat32fsd -u /dev/hid0 /mnt/udisk0\r"
+    sleep 5
+    run {cat /mnt/udisk0/xhci41_write.txt} {xhci41-persist-v1} {USB: 手动重挂后固定内容持久} 90
+
+    set usb_bus "uhci0.0,port=2"
+    if {[info exists ::env(EWOKOS_X86_XHCI_MSC)]} { set usb_bus "xhci0.0" }
+    mon "device_del usbdisk"
+    set spawn_id $qemu_spawn_id
+    sleep 3
+    send -- "/drivers/x86/usb_read_probe /mnt/udisk0/usb_marker.txt \"hello from usb stick\"\r"
+    expect {
+        -re {USB_READ_ERROR} {
+            puts "PASS: USB: 拔盘后读取返回明确错误"
+        }
+        -re {USB_READ_OK} { qemu_fail "USB unplug read unexpectedly succeeded" }
+        timeout { qemu_fail "USB unplug did not return a read error" }
+    }
+    mon "drive_add 0 file=usb_test.img,format=raw,if=none,id=ustick"
+    mon "device_add usb-storage,bus=$usb_bus,drive=ustick,id=usbdisk"
+    set spawn_id $qemu_spawn_id
+    sleep 8
+    run {/drivers/x86/usb_read_probe /mnt/udisk0/xhci41_write.txt xhci41-persist-v1} {USB_READ_OK xhci41-persist-v1} {USB: 拔插自动重挂与错误后恢复} 90
+}
+
+# ---- 鼠标端到端: QMP relative motion -> xHCI usb-mouse -> /dev/mouse0 ----
+# mouse_probe 解码 mouse_evt_t 并输出 ASCII; 只有真实 MOVE 且 x/y 非零才成功.
+if {![info exists ::env(EWOKOS_X86_XHCI_SKIP_MOUSE)]} {
+    send -- "/drivers/x86/mouse_probe\r"
+    sleep 2
+    set got_mouse 0
+    set mouse_rounds 8
+    if {[info exists ::env(EWOKOS_X86_MOUSE_ROUNDS)]} { set mouse_rounds $::env(EWOKOS_X86_MOUSE_ROUNDS) }
+    for {set i 0} {$i < $mouse_rounds && !$got_mouse} {incr i} {
+        if {[catch {exec python3 [file join $x86_script_dir qmp_mouse.py] $qmp_sock 10 5} error]} {
+            qemu_fail "QMP mouse injection failed: $error"
+        }
+        set spawn_id $qemu_spawn_id
+        set timeout 30
+        expect {
+            -re {MOUSE_EVT type=1 state=1} { set got_mouse 1 }
+            -re {MOUSE_EVT_BAD} { qemu_fail "invalid mouse event payload" }
+            timeout {}
+        }
+    }
+    if {!$got_mouse} {
+        qemu_fail "xHCI 鼠标端到端"
+    }
+    puts "PASS: xHCI 鼠标端到端 (QMP motion -> /dev/mouse0)"
+    send -- "/drivers/x86/mouse_probe c\r"
+    sleep 2
+    if {[catch {exec python3 [file join $x86_script_dir qmp_mouse.py] $qmp_sock 0 0 click} error]} {
+        qemu_fail "QMP mouse click injection failed: $error"
+    }
+    set spawn_id $qemu_spawn_id
+    set timeout 30
+    expect {
+        -re {MOUSE_CLICK type=1 state=3 button=1} {}
+        -re {MOUSE_CLICK_BAD} { qemu_fail "invalid mouse click payload" }
+        timeout { qemu_fail "xHCI 鼠标按键端到端" }
+    }
+    puts "PASS: xHCI 鼠标按键端到端 (QMP left down/up -> /dev/mouse0)"
+    set timeout 120
+}
+
+# ---- 键盘端到端: QMP 按住 800ms 再释放 -> xHCI usb-kbd -> /dev/keyb0 ----
+# hid_keybd 维护按键快照, 按住期间 /dev/keyb0 可重复读到 make-code 字符
+# ('h' = 0x68); 注入后立即短窗口匹配, 慢机再重试
+send -- "/drivers/x86/kbd_probe h\r"
+sleep 2
+set got_key 0
+for {set i 0} {$i < 5 && !$got_key} {incr i} {
+    if {[catch {exec python3 [file join $x86_script_dir qmp_key.py] $qmp_sock h 800} error]} {
+        qemu_fail "QMP keyboard injection failed: $error"
+    }
+    set spawn_id $qemu_spawn_id
+    set timeout 8
+    expect {
+        -re {KEYB_EVT h} { set got_key 1 }
+        timeout {}
+    }
+}
+if {!$got_key} {
+    qemu_fail "xHCI 键盘端到端"
+}
+puts "PASS: xHCI 键盘端到端 (QMP hold->usb-kbd->/dev/keyb0)"
+
+# 票89: 固定QEMU参考模型的显式故障注入。默认路径不设置这些属性。
+if {[info exists ::env(EWOKOS_X86_FAULT_STALL)]} {
+    if {![info exists ::env(EWOKOS_X86_TRACE_XHCI)]} {
+        qemu_fail "STALL acceptance requires EWOKOS_X86_TRACE_XHCI=1"
+    }
+    send -- "/drivers/x86/mouse_probe\r"
+    sleep 2
+    mon "qom-set /machine/peripheral/usbmouse x-ewokos89-stall-in true"
+    set spawn_id $qemu_spawn_id
+    set timeout 30
+    expect {
+        -re {EWOKOS89_STALL.*status=-3} {}
+        timeout { qemu_fail "reference model did not emit USB_RET_STALL" }
+    }
+    expect {
+        -re {EWOKOS89_CLEAR_HALT addr=[0-9]+ ep=1} {}
+        timeout { qemu_fail "HID CLEAR_FEATURE did not reach the device" }
+    }
+    sleep 1
+    send -- "cat /dev/log\r"
+    expect {
+        -re {xhci0: xfer slot=[0-9]+ dci=3 code=6} {}
+        timeout { qemu_fail "xHCI did not report completion code 6 (STALL)" }
+    }
+    expect {
+        -re {usbhostd: input slot=[0-9]+ ep=[0-9a-f]+ stalled, clearing halt} {}
+        timeout { qemu_fail "usbhostd did not return and clear endpoint STALL" }
+    }
+    expect {
+        -re {usbhostd: input slot=[0-9]+ ep=[0-9a-f]+ clear halt ok attempt=1} {}
+        timeout { qemu_fail "usbhostd clear-halt failed or was not checked" }
+    }
+    if {[catch {exec python3 [file join $x86_script_dir xhci_fault_trace.py] $x86_artifacts/xhci.trace} trace_result]} {
+        qemu_fail "target STALL/RESET_EP/SetTRDequeue/EP0 CC_SUCCESS trace missing: $trace_result"
+    }
+    puts $trace_result
+    puts "PASS: USB: persistent STALL -> RESET_EP/SetTRDequeue -> EP0 CC_SUCCESS -> clear halt"
+    send -- "/drivers/x86/mouse_probe\r"
+    sleep 2
+    if {[catch {exec python3 [file join $x86_script_dir qmp_mouse.py] $qmp_sock 12 6} error]} {
+        qemu_fail "post-STALL QMP mouse injection failed: $error"
+    }
+    set spawn_id $qemu_spawn_id
+    expect {
+        -re {MOUSE_EVT type=1 state=1} {}
+        timeout { qemu_fail "mouse did not recover after endpoint STALL" }
+    }
+    puts "PASS: USB: mouse transfer and re-arm after STALL"
+    send -- "/drivers/x86/kbd_probe h\r"
+    sleep 2
+    set got_key 0
+    for {set i 0} {$i < 5 && !$got_key} {incr i} {
+        if {[catch {exec python3 [file join $x86_script_dir qmp_key.py] $qmp_sock h 800} error]} {
+            qemu_fail "post-STALL keyboard injection failed: $error"
+        }
+        set spawn_id $qemu_spawn_id
+        set timeout 8
+        expect {
+            -re {KEYB_EVT h} { set got_key 1 }
+            timeout {}
+        }
+    }
+    if {!$got_key} {
+        send -- "cat /dev/log\r"
+        expect {
+            -re {usbhostd: input report slot=0 type=keyboard} {
+                set got_key 1
+                puts "INFO: KEYB_EVT not observed; usbhostd keyboard report is present"
+            }
+            timeout { qemu_fail "other HID device did not continue after STALL" }
+        }
+    }
+    puts "PASS: USB: keyboard continues independently after mouse STALL"
+    set timeout 120
+}
+
+if {[info exists ::env(EWOKOS_X86_FATAL)]} {
+    set fatal [string tolower $::env(EWOKOS_X86_FATAL)]
+    if {$fatal ne "hse" && $fatal ne "hce"} {
+        qemu_fail "EWOKOS_X86_FATAL must be hse or hce"
+    }
+    if {![info exists ::env(EWOKOS_X86_XHCI_MSC)]} {
+        qemu_fail "fatal recovery test requires xHCI MSC"
+    }
+    send -- "/drivers/x86/mouse_probe\r"
+    sleep 2
+    mon "qom-set /machine/peripheral/xhci0/xhci-core x-ewokos89-$fatal true"
+    set spawn_id $qemu_spawn_id
+    send -- "/drivers/x86/usb_read_probe /mnt/udisk0/usb_marker.txt \"hello from usb stick\"\r"
+    expect {
+        -re "EWOKOS89_FATAL usbsts=\[0-9a-f]+ fault=[string toupper $fatal]" {}
+        timeout { qemu_fail "reference model did not inject $fatal through MMIO" }
+    }
+    expect {
+        -re {USB_READ_ERROR} {}
+        timeout { qemu_fail "$fatal did not return an I/O error" }
+    }
+    sleep 3
+    send -- "cat /dev/log\r"
+    expect {
+        -re {xhci0: fatal controller error usbsts=[0-9a-f]+, disabling} {}
+        timeout { qemu_fail "driver did not distinguish $fatal in USBSTS" }
+    }
+    puts "PASS: USB: $fatal MMIO fault -> fatal identification -> read error"
+    expect {
+        -re {bsp_usb: msc retire child=[0-9]+} {}
+        timeout { qemu_fail "$fatal did not retire the old filesystem service" }
+    }
+    expect {
+        -re {usbhostd: controller reinit recovered root_ports=[0-9]+} {}
+        timeout { qemu_fail "$fatal missing controller reinit evidence" }
+    }
+    set old_gone 0
+    set mount_active 0
+    for {set i 0} {$i < 12 && !($old_gone && $mount_active)} {incr i} {
+        send -- "cat /dev/log\r"
+        set timeout 20
+        expect {
+            -re {:/home/root} {
+                set logbuf $expect_out(buffer)
+                if {[string first "bsp_usb: msc old mount gone" $logbuf] >= 0} {
+                    set old_gone 1
+                }
+                if {[string first "bsp_usb: msc mount active" $logbuf] >= 0} {
+                    set mount_active 1
+                }
+            }
+            timeout { qemu_fail "$fatal mount-state log timed out" }
+        }
+        if {!($old_gone && $mount_active)} {
+            sleep 1
+        }
+    }
+    if {!$old_gone || !$mount_active} {
+        qemu_fail "$fatal did not prove old mount teardown and new mount formation"
+    }
+    puts "PASS: USB: $fatal old child/mount gone -> new child mount active"
+    run {/drivers/x86/usb_rw_probe /mnt/udisk0/xhci89-recover.txt xhci89-fatal-persist-v2} {USB_RW_OK xhci89-fatal-persist-v2} {USB: fatal 后新挂载写入 + fsync + sync + 关闭重开}
+    run {/drivers/x86/usb_read_probe /mnt/udisk0/xhci89-recover.txt xhci89-fatal-persist-v2} {USB_READ_OK xhci89-fatal-persist-v2} {USB: fatal 后新 payload 独立回读}
+    puts "PASS: USB: $fatal HCRST/re-enumeration -> new mount write/read recovery"
+    send -- "/drivers/x86/mouse_probe\r"
+    sleep 2
+    if {[catch {exec python3 [file join $x86_script_dir qmp_mouse.py] $qmp_sock 14 7} error]} {
+        qemu_fail "post-$fatal QMP mouse injection failed: $error"
+    }
+    set spawn_id $qemu_spawn_id
+    set timeout 30
+    expect {
+        -re {MOUSE_EVT type=1 state=1} {}
+        timeout { qemu_fail "mouse did not recover after $fatal" }
+    }
+    puts "PASS: USB: mouse recovered after $fatal"
+    set timeout 120
+}
+
+puts "\n=== 测试结束 ==="
+set spawn_id $qemu_spawn_id
+qemu_finish

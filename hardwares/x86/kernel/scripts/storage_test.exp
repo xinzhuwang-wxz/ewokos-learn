@@ -1,0 +1,30 @@
+#!/usr/bin/env expect -f
+# ewokos x86 存储驱动验证: UEFI 启动 + AHCI/NVMe 附加盘挂载读取
+source [file join [file dirname [info script]] qemu_common.exp]
+cd $x86_kernel_dir
+set timeout 90
+if {![file exists kernel.hdd] || ![file exists sata_test.img] || ![file exists nvme_test.img] || ![file exists boot/uefi/OVMF.fd]} {
+    puts stderr "FAIL: kernel.hdd、sata/nvme 或 OVMF 输入不存在"
+    exit 1
+}
+qemu_init storage
+qemu_spawn -M pc -m 512 -display none -no-reboot -no-shutdown \
+    -serial stdio -drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on \
+    -boot c -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk \
+    -device ahci,id=ahci0 -drive id=dsata,file=sata_test.img,format=raw,if=none \
+    -device ide-hd,drive=dsata,bus=ahci0.0 \
+    -drive id=dnvme,file=nvme_test.img,format=raw,if=none \
+    -device nvme,drive=dnvme,serial=ewok0 \
+    -usb -device usb-kbd,port=1,usb_version=1 -device usb-mouse,port=2,usb_version=1
+set spawn_id $qemu_spawn_id
+qemu_login
+qemu_run {ls /mnt/sata} {sata_marker}
+puts "PASS: AHCI sata mounted, marker visible"
+qemu_run {cat /mnt/sata/sata_marker.txt} {hello from sata}
+puts "PASS: AHCI read roundtrip"
+qemu_run {ls /mnt/nvme} {nvme_marker}
+puts "PASS: NVMe mounted, marker visible"
+qemu_run {cat /mnt/nvme/nvme_marker.txt} {hello from nvme}
+puts "PASS: NVMe read roundtrip"
+puts "ALL-PASS: storage drivers (AHCI + NVMe) verified"
+qemu_finish

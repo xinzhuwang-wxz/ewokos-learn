@@ -1,0 +1,71 @@
+ENTRY(__entry)
+
+base_address = 0x4000000000;
+
+PHDRS
+{
+  init   PT_LOAD FLAGS(5); /* read-only, executable*/
+  text   PT_LOAD FLAGS(5); /* read-only, executable*/
+}
+
+SECTIONS
+{
+	/*bootloader will be compiled with phy address base at 0x8000*/
+	.init start_address : AT(start_address) ALIGN(page_align_size)
+	{
+    KEEP(*(.init .init.*))
+		*/start*.o(.text .text.*)
+		*/start*.o(.rodata .rodata.*)
+		*/start*.o(.data .data.*)
+		*/start*.o(.bss .bss.*)
+	} : init
+	. = . + 0x4000;
+	_svc_start_stack = .;
+	_init_end = ALIGN(page_align_size);
+
+	/*kernel will be compiled with virtual address base at 256GB*/
+	PROVIDE(_kernel_start = base_address + _init_end);
+
+	.text base_address + _init_end : AT(_init_end) ALIGN(page_align_size)
+	{
+		KEEP(*(.text))
+		*(.text)
+	} : text
+	. = ALIGN(page_align_size);
+
+	.data : { /** data segment */
+		*(.data*)
+	}
+	. = ALIGN(page_align_size);
+
+	_bss_start = .;
+	.bss : 
+	{ 
+		*(.bss*)
+	}
+	. = ALIGN(page_align_size);
+	_bss_end = .;
+
+	. = . + 0x4000;
+	_irq_stack = .;
+
+	. = . + 0x4000;
+	_abt_stack = .;
+
+	. = . + 0x4000;
+	_undef_stack = .;
+
+	. = . + 0x4000;
+	_svc_stack = .;
+	/*
+	 * The AArch64 SMP entry code gives each core a private SVC stack by
+	 * adding core_id * 0x4000 to _svc_stack.  Reserve the corresponding
+	 * three additional stack slots here; without them cores 1..3 landed
+	 * in KERNEL_VSYSCALL_INFO/page-table memory and corrupted kernel state.
+	 */
+	. = . + (0x4000 * 3);
+	PROVIDE(_kernel_sp = .);
+
+	. = ALIGN(page_align_size);
+	PROVIDE(_kernel_end = .);
+}
