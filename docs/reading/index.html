@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ewokos-learn 中文源码精读：沿真实调用链理解 AArch64 启动、微内核、用户态服务、图形合成、边缘推理与验证恢复。">
+  <meta name="source-commit" content="5837d74c947942dd88e0b72e294a13014c93c65f">
+  <title>ewokos-learn 源码精读｜从启动到边缘推理恢复</title>
+  <link rel="stylesheet" href="reading.css?v=20261209">
+  <script src="reading.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#content">跳到正文</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-top">
+        <a class="brand" href="https://github.com/xinzhuwang-wxz/ewokos-learn">ewokos-learn</a>
+        <nav class="header-links" aria-label="仓库链接">
+          <a href="https://github.com/xinzhuwang-wxz/ewokos-learn">返回仓库</a>
+          <a href="../wiki/README.zh.md">已有中文教程</a>
+          <a href="https://github.com/MisaZhu/ewokos">上游 EwokOS</a>
+        </nav>
+      </div>
+      <p class="eyebrow">SOURCE READING · 中文源码精读</p>
+      <h1>从第一条指令，到一次可恢复的推理</h1>
+      <p class="lede">不把目录名当架构图。沿 <strong>ewokos-learn</strong> 的真实 Makefile、汇编、内核函数和用户态调用，逐段重建“构建启动 → 内核机制 → 用户态服务 → 边缘计算 → 验证恢复”。</p>
+      <ol class="hero-flow" aria-label="阅读主线">
+        <li>构建启动</li><li>内核机制</li><li>用户态服务</li><li>边缘计算</li><li>验证恢复</li>
+      </ol>
+      <dl class="commit-card">
+        <dt>源码链接固定到</dt><dd><code>5837d74c947942dd88e0b72e294a13014c93c65f</code></dd>
+        <dt>历史完整闭环实测</dt><dd><code>0bd1f2b62e69fb7573504a02e91ca1ae421976fd</code>（不是本页重新运行）</dd>
+        <dt>本页制作方式</dt><dd>静态源码逐段阅读；按读者要求，本次不补跑 QEMU 推理</dd>
+      </dl>
+    </div>
+  </header>
+
+  <div class="page-layout">
+    <aside class="sidebar">
+      <nav class="toc" aria-label="源码精读目录">
+        <p class="toc-title">阅读路径</p>
+        <ol>
+          <li><a href="#contract">00 · 读者契约与证据口径</a></li>
+          <li><a href="#build">01 · 构建与 AArch64 启动链</a></li>
+          <li><a href="#process">02 · 进程、调度与上下文切换</a></li>
+          <li><a href="#memory">03 · 64 KiB 页表与写时复制</a></li>
+          <li><a href="#kernel-path">04 · 异常、系统调用、IPC 与 Capability</a></li>
+          <li><a href="#userland">05 · init、core、VFS 与服务注册</a></li>
+          <li><a href="#graphics">06 · xserverd 共享帧与脏区合成</a></li>
+          <li><a href="#edge">07 · 边缘推理、KUDA 与恢复闭环</a></li>
+          <li><a href="#performance">08 · 性能测量、护栏与边界</a></li>
+          <li><a href="#coverage">09 · 覆盖清单与继续阅读</a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="content">
+      <details class="toc-mobile">
+        <summary>展开源码精读目录</summary>
+        <nav class="toc" aria-label="移动端源码精读目录">
+          <ol>
+            <li><a href="#contract">00 · 读者契约与证据口径</a></li>
+            <li><a href="#build">01 · 构建与 AArch64 启动链</a></li>
+            <li><a href="#process">02 · 进程、调度与上下文切换</a></li>
+            <li><a href="#memory">03 · 64 KiB 页表与写时复制</a></li>
+            <li><a href="#kernel-path">04 · 异常、系统调用、IPC 与 Capability</a></li>
+            <li><a href="#userland">05 · init、core、VFS 与服务注册</a></li>
+            <li><a href="#graphics">06 · xserverd 共享帧与脏区合成</a></li>
+            <li><a href="#edge">07 · 边缘推理、KUDA 与恢复闭环</a></li>
+            <li><a href="#performance">08 · 性能测量、护栏与边界</a></li>
+            <li><a href="#coverage">09 · 覆盖清单与继续阅读</a></li>
+          </ol>
+        </nav>
+      </details>
+
+      <section id="contract" class="chapter" tabindex="-1">
+        <span class="chapter-number">00 / READER CONTRACT</span>
+        <h2>读完后，你应能重建系统，而不是背出模块名</h2>
+        <p class="chapter-intro">这份精读不是上游 EwokOS 的泛泛介绍，也不替代仓库已有教程。它专门回答：当前 <strong>ewokos-learn</strong> 源码里，一次启动和一次边缘推理究竟怎样穿过各层，哪些证据能证明它工作，哪些结论仍受载体限制。</p>
+        <div class="contract-grid">
+          <article class="contract-card"><h3>重建</h3><p>从 <code>make</code> 跟到 <code>__entry</code>、init、core、vfsd 和 shell；说清每个关键函数被谁调用、改什么状态。</p></article>
+          <article class="contract-card"><h3>验算</h3><p>手算 64 KiB 页表索引和物理地址；追踪 fork 写时复制及 <code>1,5,9</code> 的三次 argmax。</p></article>
+          <article class="contract-card"><h3>判断证据</h3><p>区分当前静态源码、历史完整克隆验证、上游参照；知道性能数字的测量入口和 Guard。</p></article>
+          <article class="contract-card"><h3>识别边界</h3><p>不把 CPU 模拟器叫 GPU，不把 AArch64 QEMU 的收益外推到所有板卡，不把历史通过冒充本次执行。</p></article>
+        </div>
+        <div class="note-pre">
+          <p><strong>读图方法：</strong>正文中的流程图负责建立顺序，源码链接负责证明顺序。点击任意 <span class="mono">path:Lx–Ly</span> 都会打开固定提交的对应行，而非漂移的 <code>main</code> 分支。</p>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="证据标签说明">
+          <table>
+            <caption>本页使用的三类证据</caption>
+            <thead><tr><th scope="col">标签</th><th scope="col">含义</th><th scope="col">可以推出什么</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><span class="tag">静态源码</span></th><td>直接读取固定提交及模型元数据</td><td>实现结构、判断分支、状态副作用、理论地址换算</td></tr>
+              <tr><th scope="row"><span class="tag historical">历史实测</span></th><td><code>plan/handoff-205.md</code> 保留的干净克隆验证</td><td>该次配置下确实启动、推理、失败、恢复并退出</td></tr>
+              <tr><th scope="row"><span class="tag unrun">本次未运行</span></th><td>按读者要求，本轮不重新执行客体</td><td>不据此声称当前工作树再次通过；只做静态与网页验收</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="build" class="chapter" tabindex="-1">
+        <span class="chapter-number">01 / BUILD &amp; BOOT</span>
+        <h2>构建不是 Prelude：它决定了第一条指令在哪里</h2>
+        <p class="chapter-intro">先从机器配方而不是概念图开始。目标 AArch64 virt 的镜像由用户态 rootfs、SD 镜像和内核三部分组成；QEMU 的最后一条启动参数又必须与内核页大小、GIC 型号和内存布局一致。</p>
+
+        <h3>1.1 <code>make x</code> 怎样变成可启动系统</h3>
+        <div class="code-path"><strong>真实顺序：</strong><code>porting.qemu/system: x</code> → <code>x_sys</code> → <code>final</code> → <code>sd</code> → 内核 <code>run-headless</code></div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="构建配方逐段说明">
+          <table>
+            <caption>从用户态编译到 QEMU 入口</caption>
+            <thead><tr><th scope="col">配方 / 行</th><th scope="col">输入与动作</th><th scope="col">产物及下游</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/system/Makefile#L50-L84">system/Makefile:L50–84</a></th><td><code>x: x_sys</code> 后递归调用 <code>final</code>；<code>x_sys</code> 汇合 gui、network、xwin 和 <code>usr/</code>。</td><td>不是单个二进制，而是一棵 rootfs；<code>TARGET_DIR=$(BUILD_DIR)/rootfs</code>。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/platform/make.inc#L30-L36">platform/make.inc:L30–36</a></th><td><code>final</code> 把暂存 rootfs 复制到 <code>build_aarch64</code>，随后删除暂存目录。</td><td>最终镜像内容来自这里，而不是继续引用已删除的暂存目录。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/system/Makefile#L108-L119">system/Makefile:L108–119</a></th><td>新建 1 GiB raw 文件，按 4096 字节块创建 ext2/ext3，再用 <code>e2cp</code> 将 final 树写入镜像。</td><td><code>root_aarch64.img</code> 同时是持久 rootfs 和客体可验证文件来源。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/kernel/Makefile#L75-L114">kernel/Makefile:L75–114</a></th><td>AArch64 选 <code>kernel8.img</code>；64 KiB 时默认 TCG + cortex-a72，并强制 GICv3。</td><td>与启动汇编的 GIC 系统寄存器路径匹配；不能用 QEMU 默认 GICv2 替代。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/kernel/Makefile#L172-L197">kernel/Makefile:L172–197</a></th><td>AArch64 加载 raw image，virtio-blk 挂 rootfs，追加网络与 9P hostshare，<code>run-headless</code> 使用 <code>-nographic</code>。</td><td>客体 runner 复用此配方，而不是另写一条容易漂移的 QEMU 命令。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note-warn"><p><code>config.mk</code> 默认写 16 KiB，但 README 的 TCG 示例显式传 <code>PAGE_SIZE=64k</code>。Makefile 在 64 KiB 分支选 cortex-a72；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/README.md#L4-L15">porting.qemu/README.md:L4–15</a> 说明原因：该 CPU 模型不声明 16 KiB granule。切换粒度必须干净重建，用户态 ABI 不变。</p></div>
+
+        <h3>1.2 链接脚本：物理装载别名与高半内核</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/kernel/mkos.lds.S#L1-L32">mkos.lds.S:L1–32</a> 声明 <code>ENTRY(__entry)</code>，把 <code>.init</code> 放到 <code>LOAD_ADDRESS=0x40080000</code>，再把正式 <code>.text</code> 链到以 <code>0x4000000000</code> 为基准的高半地址。启动早期因此存在两种视角：CPU 从低物理装载地址执行，随后页表把同一批物理页映射到高半虚拟地址。</p>
+        <div class="formula" role="region" aria-label="内核虚拟地址与物理地址换算" tabindex="0">
+          <math><mi>V2P</mi><mo>(</mo><mi>V</mi><mo>)</mo><mo>=</mo><mi>V</mi><mo>−</mo><mi>KERNEL_BASE</mi><mo>+</mo><mi>phy_offset</mi></math><br>
+          <math><mi>P2V</mi><mo>(</mo><mi>P</mi><mo>)</mo><mo>=</mo><mi>P</mi><mo>−</mo><mi>phy_offset</mi><mo>+</mo><mi>KERNEL_BASE</mi></math>
+        </div>
+        <p>宏定义见 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/include/mm/mmu.h#L10-L16">kernel/include/mm/mmu.h:L10–16</a>。这里的 <code>phy_offset</code> 来自运行时 BSP，不应把所有平台的物理装载地址都硬编码成同一个数。</p>
+
+        <h3>1.3 <code>__entry</code>：先建立执行环境，再进入 C</h3>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="AArch64 汇编启动逐段">
+          <table>
+            <caption><code>kernel/platform/aarch64/arch/v8/boot.S</code> 的核心启动段</caption>
+            <thead><tr><th scope="col">行段</th><th scope="col">逐段语义与副作用</th><th scope="col">下游汇合</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/v8/boot.S#L15-L65">L15–65</a></th><td>屏蔽 DAIF；读取 CurrentEL。若从 EL2 进入，配置 GICv3 系统寄存器访问、HCR_EL2、SPSR_EL2 和 ELR_EL2，再 <code>eret</code> 到 EL1。</td><td>保证后续 EL1 的 ICC_* 访问不会变成未定义指令。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/v8/boot.S#L69-L128">L69–128</a></th><td>关闭 MMU 和对齐检查，开启 FP/SIMD 与 SMP，选择 EL1 栈；清指令缓存和 TLB，再开启 I/D cache。</td><td>此时还没有完整进程概念，只有裸机栈和早期执行环境。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/v8/boot.S#L133-L178">L133–178</a></th><td>调用 <code>_boot_start</code> 建早期页表；解析 core id，主核进入 <code>_kernel_entry_c</code>，副核用独立栈进入 <code>_slave_kernel_entry_c</code>。</td><td>启动从单核裸机路径分流为 BSP 主核初始化和 SMP 副核等待调度。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/v8/boot.S#L187-L249">L187–249</a></th><td>按 4/16/64 KiB 选择 TCR 的 TG0/TG1 与 VA 位数，<code>load_boot_pgt</code> 写 MAIR、TTBR0、TCR，最后设置 SCTLR.M。</td><td>MMU 打开后，C 代码可以使用高半映射。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/kernel/bsp/start.c#L70-L87">bsp/start.c:L70–87</a> 的 <code>_boot_start</code> 只做三个范围映射：低 64 MiB 恒等映射、同物理页的 KERNEL_BASE 高半映射、256 MiB MMIO。输入是虚拟基址、物理基址、长度和设备属性；输出是写入 <code>startup_page_dir</code> 的描述符，再由汇编装载。早期页表不是完整进程页表，只是够进入内核的“脚手架”。</p>
+
+        <h3>1.4 C 入口：从全局内核到第一个用户进程</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/kernel.c#L343-L468">kernel/kernel/src/kernel.c:L343–468</a> 的 <code>_kernel_entry_c</code> 是主核总入口。它先清 BSS、初始化 sys_info 和异常向量，再建立正式 kernel VM；之后依次初始化早期 SD、kernel.conf、可分配物理页、事件、DMA、信号量、IRQ、共享内存和进程表。只有这些对象存在，<code>load_init_proc()</code> 才有意义。最后启动其他核、设置定时器、打开中断，主核进入 <code>halt()</code> 的 WFI 循环，由调度接管。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/loadinit/sd/loadinit.c#L12-L55">loadinit/sd/loadinit.c:L12–55</a> 则完成内核到用户态的第一次交接：</p>
+        <ol>
+          <li>从启动文件系统读取 <code>/sbin/init</code>，失败立即返回，不制造空进程。</li>
+          <li><code>proc_create(TASK_TYPE_PROC, NULL)</code> 创建无父进程，设 uid=0，激活其地址空间。</li>
+          <li>分配共享内存并复制 ELF；<code>proc_load_elf</code> 解析并替换该进程映像。</li>
+          <li>失败时解除共享映射并删除 shm；成功后进程进入 ready，等待调度。</li>
+        </ol>
+        <div class="figure">
+          <svg viewBox="0 0 940 170" role="img" aria-labelledby="boot-svg-title boot-svg-desc">
+            <title id="boot-svg-title">AArch64 启动调用链</title>
+            <desc id="boot-svg-desc">从 Make 配方经汇编入口、内核 C 入口和 loadinit，到用户态 init、core、vfsd 与 shell。</desc>
+            <g font-family="sans-serif" font-size="15" fill="#102a3a" text-anchor="middle">
+              <g><rect x="10" y="48" width="130" height="62" rx="8" fill="#eaf5f3" stroke="#087e7a"/><text x="75" y="75">Make / rootfs</text><text x="75" y="96">QEMU 参数</text></g>
+              <text x="151" y="85" fill="#087e7a">→</text>
+              <g><rect x="166" y="48" width="130" height="62" rx="8" fill="#fff" stroke="#94a9b4"/><text x="231" y="75">__entry</text><text x="231" y="96">_boot_start</text></g>
+              <text x="307" y="85" fill="#087e7a">→</text>
+              <g><rect x="322" y="48" width="140" height="62" rx="8" fill="#fff" stroke="#94a9b4"/><text x="392" y="75">_kernel_entry_c</text><text x="392" y="96">VM / IRQ / procs</text></g>
+              <text x="473" y="85" fill="#087e7a">→</text>
+              <g><rect x="488" y="48" width="130" height="62" rx="8" fill="#fff" stroke="#94a9b4"/><text x="553" y="75">load_init_proc</text><text x="553" y="96">ELF → shm</text></g>
+              <text x="629" y="85" fill="#087e7a">→</text>
+              <g><rect x="644" y="48" width="130" height="62" rx="8" fill="#eaf5f3" stroke="#087e7a"/><text x="709" y="75">/sbin/init</text><text x="709" y="96">EL0 · pid 0</text></g>
+              <text x="785" y="85" fill="#087e7a">→</text>
+              <g><rect x="800" y="48" width="130" height="62" rx="8" fill="#fff3e4" stroke="#a65a12"/><text x="865" y="75">core + vfsd</text><text x="865" y="96">脚本 → shell</text></g>
+            </g>
+          </svg>
+          <figcaption>图 1：每个框都能回到本节的函数与配方；图中省略的错误分支在对应源码段落单独说明。</figcaption>
+        </div>
+
+        <h3>1.5 为什么驱动和服务住在用户进程</h3>
+        <p>这不是“文件多一点”的组织偏好，而是故障边界：内核保留进程/地址空间/异常/IPC/Capability 等最小机制；<code>core</code> 管理服务注册与进程元数据，<code>vfsd</code> 管理命名空间和描述符，具体文件系统、显示、网络和计算后端再作为独立服务运行。于是服务替换可通过 exec 重建身份，服务崩溃可由 core/vfsd 清理挂载和引用，调用方看到的是 IPC 错误而不是整个内核地址空间被任意驱动写入。</p>
+        <div class="note-ask"><p>沿图 1 反向回答：若删掉 <code>core</code>，为什么进程仍能创建，却可能找不到 VFS 服务？若删掉 <code>vfsd</code>，为什么内核仍能 exec init，却无法解释普通路径？答案分别在服务注册和命名空间，不在进程创建原语本身。</p></div>
+      </section>
+
+      <section id="process" class="chapter" tabindex="-1">
+        <span class="chapter-number">02 / PROCESS &amp; SCHEDULING</span>
+        <h2>调度的真实单位是上下文，不是一个抽象的“进程盒子”</h2>
+        <p class="chapter-intro">EwokOS 同时有进程与线程任务。每个任务有 <code>context_t</code>、状态、core、ready 链表节点和指向地址空间的引用；进程还能被注入中断、signal 或 IPC handler 上下文。理解 <code>proc_switch</code>，才能把调度、IPC 和用户态中断连起来。</p>
+
+        <h3>2.1 选择下一个任务</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/schedule.c#L8-L36">schedule.c:L8–36</a> 很短，但顺序重要：先在当前 core 进入 proc lock；把 idle 标为 WAIT；从 ready 队列取下一任务；若没有任务才选 idle；将目标标为 RUNNING 并调用 <code>proc_switch</code>。没有 idle 且没有 ready 是 panic，不是静默返回到旧上下文。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/proc.c#L1562-L1589">proc.c:L1562–1589</a> 还执行每进程 CPU 上限：统计同一 <code>space</code> 在其他 core 上 RUNNING 的任务，达到上限则把候选重新排队，最多扫描 64 次。它防止一个多线程计算进程挤掉 sshd/X/vfsd，但不能据此推断严格的实时优先级或公平性证明。</p>
+
+        <h3>2.2 <code>proc_switch</code> 逐段：旧现场、新地址空间、注入帧</h3>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="上下文切换逐段说明">
+          <table>
+            <caption><code>proc.c:L1292–1465</code> 的执行顺序</caption>
+            <thead><tr><th scope="col">顺序</th><th scope="col">源码动作</th><th scope="col">状态 / 数据流</th></tr></thead>
+            <tbody>
+              <tr><th scope="row" class="numeric">① L1292–1317</th><td>进入 proc lock，解析当前任务，执行运行上限与 ready 成员检查，移除目标的队列链接。</td><td>防止同一任务在 ready 队列重复出现，也防止超上限直接切入。</td></tr>
+              <tr><th scope="row" class="numeric">② L1319–1341</th><td>若旧任务仍有效，把当前异常帧复制到 <code>cproc-&gt;ctx</code>；若已有 restore_pending，则丢弃临时注入帧并恢复快照。</td><td>保存的是完整寄存器现场，不只 PC；架构有 FPU 区域时同步保存。</td></tr>
+              <tr><th scope="row" class="numeric">③ L1344–1354</th><td>目标不同且 <code>space</code> 不同才调用 <code>proc_space_activate</code>。</td><td>线程共享 owner 地址空间，避免无意义 TTBR 切换与 TLB 成本。</td></tr>
+              <tr><th scope="row" class="numeric">④ L1371–1420</th><td>若是主进程上下文，依次检查 interrupt、signal、单任务 IPC 的 START/do_switch，改写 PC/LR/SP 和参数寄存器。</td><td>普通线程不经过这三种主上下文注入；pool worker 保留自己绑定的 handler 帧。</td></tr>
+              <tr><th scope="row" class="numeric">⑤ L1423–1465</th><td>旧 RUNNING 任务回 ready；目标标 RUNNING 并设为 current；交换 TLS；把 <code>to-&gt;ctx</code> 复制回异常帧。</td><td>汇编最后 <code>eret</code> 时进入目标用户现场，C 函数本身并不“跳到另一个栈去返回”。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/common/src/interrupt.S#L174-L204">interrupt.S:L174–204</a> 给出交接的两端：<code>SAVE_IRQ_CONTEXT</code> 把 GPR、SIMD、SP_EL0、SPSR_EL1、ELR_EL1 等压到内核栈；C 侧修改这份帧；<code>RESTORE_IRQ_CONTEXT</code> 恢复后 <code>eret</code>。所以“切换”是内存中的目标帧替换将要恢复的帧。</p>
+        <div class="note-warn"><p>源码注释中关于 x86 的“secondary cores have no timer tick”不适用于当前 AArch64 实现：<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/irq.c#L142-L177">irq.c:L142–177</a> 明确让副核本地 tick 也执行 <code>schedule</code>。精读以当前路径为准，不把注释或旧教程中的跨平台说法混用。</p></div>
+
+        <h3>2.3 fork：先共享，再在写入时分叉</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/svc.c#L212-L253">svc.c:L212–253</a> 的 <code>sys_fork</code> 调 <code>kfork</code> 创建子任务，复制当前帧后让子任务返回值 0、父任务得到 child pid。core 已就绪时，父子先被 park，再发布 <code>KEV_PROC_CREATED</code>；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/core/core.c#L600-L621">core.c:L600–621</a> 克隆 cwd/env、通知 vfsd 克隆 fd 状态，然后按 child pid token 唤醒双方。这样用户态元数据与内核任务不会在半初始化状态被看到。</p>
+        <p>内存侧 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/proc.c#L3431-L3505">proc.c:L3431–3505</a> 先 <code>proc_create</code>，复制上下文，再对 TASK_TYPE_PROC 调 <code>proc_clone</code>。父堆页共享引用并改成只读；栈逐页克隆；动态加载窗口也复制。若中途失败，尚未运行的半成品子进程被终止并归还资源，而不是返回一个缺页的 pid。</p>
+      </section>
+
+      <section id="memory" class="chapter" tabindex="-1">
+        <span class="chapter-number">03 / MEMORY &amp; MMU</span>
+        <h2>64 KiB 不是把 4 KiB 简单放大：索引层级也会变</h2>
+        <p class="chapter-intro">这一节从宏定义推导页表结构，再回到 <code>map_page</code> 和 <code>resolve_phy_address</code>。随后用一个具体地址完成一次翻译，并说明 fork 后第一次写页为何触发数据异常。</p>
+
+        <h3>3.1 从 <code>PAGE_SHIFT=16</code> 推出所有尺度</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/common/include/mm/mmudef.h#L10-L47">mmudef.h:L10–47</a> 固定：64 KiB 页大小、64 KiB 页表、每项 8 字节、每级 13 位索引；64 KiB 路径使用 root → L3 两级。</p>
+        <div class="formula" role="region" aria-label="64 KiB 页表尺度推导" tabindex="0">
+          <math><mi>PAGE_SIZE</mi><mo>=</mo><msup><mn>2</mn><mn>16</mn></msup><mo>=</mo><mn>65536</mn><mtext> bytes</mtext></math><br>
+          <math><mi>PAGE_DIR_NUM</mi><mo>=</mo><mfrac><mn>65536</mn><mn>8</mn></mfrac><mo>=</mo><mn>8192</mn><mo>=</mo><msup><mn>2</mn><mn>13</mn></msup></math><br>
+          <math><mi>PAGE_TABLE_SPAN_L3</mi><mo>=</mo><msup><mn>2</mn><mn>16</mn></msup><mo>×</mo><msup><mn>2</mn><mn>13</mn></msup><mo>=</mo><msup><mn>2</mn><mn>29</mn></msup><mtext> bytes = 512 MiB</mtext></math><br>
+          <math><mi>VA</mi><mo>=</mo><mo>(</mo><msub><mi>i</mi><mi>root</mi></msub><mo>≪</mo><mn>29</mn><mo>)</mo><mo>+</mo><mo>(</mo><msub><mi>i</mi><mi>L3</mi></msub><mo>≪</mo><mn>16</mn><mo>)</mo><mo>+</mo><mi>offset</mi></math>
+        </div>
+        <p>root 自身也有 8192 项，因此两级覆盖 <span class="mono">2<sup>13</sup> × 2<sup>29</sup> = 2<sup>42</sup></span> 字节。它与 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/v8/boot.S#L187-L218">boot.S:L187–218</a> 在 64 KiB 分支写 <code>T0SZ=T1SZ=22</code> 一致：<span class="mono">2<sup>64−22</sup> = 2<sup>42</sup></span>。</p>
+
+        <div class="example">
+          <p class="example-title">算例：VA = <code>0x4001234567</code></p>
+          <p>按上面的宏手算：</p>
+          <ul>
+            <li><code>i_root = (VA &gt;&gt; 29) &amp; 0x1fff = 512</code>；</li>
+            <li><code>i_L3 = (VA &gt;&gt; 16) &amp; 0x1fff = 291</code>；</li>
+            <li><code>offset = VA &amp; 0xffff = 0x4567</code>。</li>
+          </ul>
+          <p>若 L3 叶项的输出页基址为 <code>0x48000000</code>，则 <code>PA = 0x48000000 | 0x4567 = 0x48004567</code>。这里标为<strong>推算</strong>，不是读取了某次运行中的 PTE。</p>
+        </div>
+        <p>代码如何对应：<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/common/src/mmu_arch.c#L14-L40">mmu_arch.c:L14–40</a> 在 root 项不存在时分配并清零一张 L3 表，把 root 项设为 TABLE，再写 L3 的权限、物理页号和属性；用户半设 nG，共享内核半保持 global。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/common/src/mmu_arch.c#L122-L155">L122–155</a> 用同样索引读取叶项，将 <code>pte_get_address() &lt;&lt; 16</code> 与页内偏移相或。表项为空返回 0，因此调用方不能把“物理地址 0”误当成有效映射。</p>
+
+        <h3>3.2 正式内核映射与 per-process 共享高半</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/kernel.c#L43-L68">kernel.c:L43–68</a> 的 <code>set_kernel_vm</code> 映射内核映像、页表池、vsyscall 信息、早期 kmalloc、可分配页表池和 MMIO；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/kernel.c#L88-L107">L88–107</a> 再把可分配物理 RAM 建成 direct map。用户进程地址空间通过架构 hook 共享内核高半，只私有化用户半，fork 不需要复制整个内核映射。</p>
+        <div class="note-pre"><p><strong>三种地址不要混：</strong>用户 VA 用于进程访问；PTE 中物理地址用于总线/RAM；内核 direct-map 的 P2V 别名让内核复制页内容。<code>memcpy</code> 发生在内核别名上，但用户看到的仍是自己的 VA。</p></div>
+
+        <h3>3.3 写时复制：一次 data abort 的完整因果链</h3>
+        <p>fork 后父子共享物理页 P，双方 PTE 只读，页引用数为 2。任何一方写入时，硬件产生权限/翻译类 data abort；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/irq.c#L459-L558">irq.c:L459–558</a> 先区分内核/用户来源和故障范围，再对可恢复的用户 heap/stack 调 <code>copy_on_write</code>。不是任何非法地址都“补一页”：范围外返回 illegal address，权限不符返回 access denied，内核自身错误仍 halt。</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="写时复制分支">
+          <table>
+            <caption><code>copy_on_write</code> 的两个分支（irq.c:L196–250）</caption>
+            <thead><tr><th scope="col">条件</th><th scope="col">分配与复制</th><th scope="col">映射和引用副作用</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">已映射且 <code>refs == 1</code></th><td>不分配新页，也不复制 64 KiB 内容。</td><td>只把该空间 PTE 改回可写并 flush TLB；另一线程已先处理同一故障时也走这里。</td></tr>
+              <tr><th scope="row">共享页或尚未 backing</th><td>分配新页；共享页复制旧内容，未 backing 页清零。</td><td>旧映射 unmap_page_ref，新页 map_page_ref 为 RW；提交引用变化后再 flush TLB。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/irq.c#L196-L250">完整实现</a> 还在 stack 页上调用 <code>arch_mark_stack_pte_noexec</code>，恢复写入不等于顺带恢复执行权限。引用提交先使各核 TLB 中的旧翻译失效，再释放最后引用的物理页，避免旧映射仍可见时提前回收。</p>
+        <div class="note-ask"><p>用同一算例继续推导：若 P 的 refs 从 2 变为 1 后另一方再次写，为什么不再复制？因为此时它已是唯一引用者，直接恢复可写即可；COW 的成本发生在共享后的首次写，而不是每次写。</p></div>
+      </section>
+
+      <section id="kernel-path" class="chapter" tabindex="-1">
+        <span class="chapter-number">04 / EXCEPTION · SYSCALL · IPC · CAPABILITY</span>
+        <h2>用户态与微内核之间，既有入口，也有权限和等待规则</h2>
+        <p class="chapter-intro">系统调用与硬件 IRQ 都先保存现场，但后续路径不同：SVC 进入编号分发，IRQ 进入统一中断分发；IPC 又叠加请求生命周期、调度和 Capability。以下沿真实入口说明，而不是把 <code>svc #0</code> 当成全部。</p>
+
+        <h3>4.1 异常入口与系统调用分发</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/platform/aarch64/arch/common/src/interrupt.S#L119-L193">interrupt.S:L119–193</a> 的向量表按 0x80 对齐。同步异常保存上下文后读取 ESR_EL1，高 6 位为 SVC 类别时进入 <code>svc_entry</code>，把当前栈帧作为第五个参数交给 <code>svc_handler</code>；IRQ 则调 <code>irq_handler</code>。返回前都从同一份可能已被调度器替换的帧恢复。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/svc.c#L1301-L1344">svc.c:L1301–1344</a> 先关 IRQ、计数，再分两类：只返回标量且不写用户内存的查询走无 kernel lock fastpath；其余持 kernel lock。若 current proc 已被其他核终止，直接调度离开；若有未完成的 handler restore，也先恢复而不是再发一个调用。未知编号在 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/svc.c#L1035-L1047">L1035–1047</a> 明确返回 -1，避免把寄存器里的调用号误当成功。</p>
+        <div class="note-pre"><p><strong>fastpath 的约束不是“这个函数很快”，而是“不会写用户内存”。</strong>写用户缓冲可能触发 demand paging，而缺页处理需要 kernel lock；若同时持有 proc lock，就会与其他路径形成锁顺序反转。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/svc.c#L63-L91">svc.c:L63–91</a> 把这个并发理由写在实现旁。</p></div>
+
+        <h3>4.2 硬件 IRQ 怎样进入用户驱动</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/interrupt.c#L79-L123">interrupt.c:L79–123</a> 的注册属于 owning process，而不是调用线程：记录 irq、uuid、用户 handler entry 和 data，确保注入栈存在，再按 owner 所在 core 打开该 IRQ。进程退出或 exec 时，<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/interrupt.c#L126-L142">L126–142</a> 屏蔽并清空其注册，防止 level IRQ 无人应答而连续触发。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/interrupt.c#L150-L194">L150–194</a> 投递时先检查目标代际与状态；handler 忙则屏蔽硬件线并记 pending；否则保存主上下文，设置 START，再经 <code>proc_switch_multi_core</code> 切入。用户 handler 执行完 <code>SYS_INTR_END</code> 后，<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/interrupt.c#L312-L390">L312–390</a> 恢复原现场、处理 pending、重新打开仍注册的 IRQ 并调度。这就是“驱动运行在用户进程”在异常层面的具体实现。</p>
+
+        <h3>4.3 IPC 的三段旅程：client → server → client</h3>
+        <div class="figure">
+          <svg viewBox="0 0 940 190" role="img" aria-labelledby="ipc-svg-title ipc-svg-desc">
+            <title id="ipc-svg-title">同步 IPC 请求与回复</title>
+            <desc id="ipc-svg-desc">客户端验证 proto 后创建请求，服务端 worker 处理并设置回复，客户端再取回结果。</desc>
+            <g font-family="sans-serif" font-size="15" fill="#102a3a">
+              <rect x="20" y="35" width="230" height="105" rx="10" fill="#eaf5f3" stroke="#087e7a"/>
+              <text x="135" y="65" text-anchor="middle">client · SYS_IPC_CALL</text>
+              <text x="35" y="91">输入：serv_pid, call_id, proto</text>
+              <text x="35" y="116">检查：调用方、地址空间、CAP_EP</text>
+              <rect x="355" y="35" width="230" height="105" rx="10" fill="#fff" stroke="#94a9b4"/>
+              <text x="470" y="65" text-anchor="middle">server · worker</text>
+              <text x="370" y="91">proc_ipc_req 分配 uid</text>
+              <text x="370" y="116">读参数 → 业务 handler → 写回复</text>
+              <rect x="690" y="35" width="230" height="105" rx="10" fill="#fff3e4" stroke="#a65a12"/>
+              <text x="805" y="65" text-anchor="middle">client · GET_RETURN</text>
+              <text x="705" y="91">未好：-1 / park / 用户态重试</text>
+              <text x="705" y="116">完成：复制 proto 并清回复槽</text>
+              <text x="285" y="90" fill="#087e7a" font-size="24">→</text><text x="625" y="90" fill="#087e7a" font-size="24">→</text>
+              <text x="470" y="168" text-anchor="middle" fill="#5b6974">同步请求可直接切换到同 core worker；异步 / NO_WAIT 不走同一等待路径</text>
+            </g>
+          </svg>
+          <figcaption>图 2：IPC 是带 uid、对象生命周期和调度语义的消息协议；它不是“普通函数指针跨进程调用”。</figcaption>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/ipc.c#L1381-L1455">ipc.c:L1381–1455</a> 先把用户 <code>proto_t</code> 验证成固定 view，拒绝 self IPC 和“同地址空间伪装的跨线程 self IPC”，再处理 disabled 与可选 CAP_EP 检查。请求参数随后由 <code>proc_ipc_req</code> 复制进内核请求对象，用户后续修改原 buffer 不会改变已排队请求。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/ipc.c#L1457-L1610">L1457–1610</a> 区分多任务池与单任务注入：pool worker 与 client 绑定同一 core，同步请求可直接 <code>proc_switch_multi_core</code> 给 worker；无空闲 worker 时返回 RETRY 或把 client 排队。同一请求者已有 in-flight 请求时，新请求等前一个完成，避免回复和共享状态乱序。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/ipc.c#L1620-L1680">L1620–1680</a> 的 <code>proc_ipc_get_return</code> 先按 uid 和 client 验证请求。未返回时给 -1，NO_WAIT 直接轮询，否则 park；完成后检查输出容量，复制 reply，清 uid/state 并释放 reply proto。-2 表示请求不匹配，不能把它当作“暂时没好”继续等。</p>
+
+        <h3>4.4 Capability：权限必须绑定对象和代际</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/cap.c#L7-L34">cap.c:L7–34</a> 定义模型：每个 owner process 有 cnode；线程共享其权限；fork 复制 cnode，exec 按 uid 重置，再应用策略；对象 cap 保存 pid+uuid、物理范围或 IRQ 等值。</p>
+        <div class="formula" role="region" aria-label="Capability 权限判定" tabindex="0">
+          <math><mi>allow</mi><mo>=</mo><mi>root</mi><mo>∨</mo><mo>(</mo><mi>type_match</mi><mo>∧</mo><mo>(</mo><mi>c.rights</mi><mo>&amp;</mo><mi>requested</mi><mo>)</mo><mo>=</mo><mi>requested</mi><mo>∧</mo><mi>object_match</mi><mo>)</mo></math><br>
+          <math><mi>frame_match</mi><mo>=</mo><mo>(</mo><mi>paddr</mi><mo>≥</mo><mi>cap_base</mi><mo>)</mo><mo>∧</mo><mo>(</mo><mi>paddr</mi><mo>+</mo><mi>size</mi><mo>≤</mo><mi>cap_end</mi><mo>)</mo></math>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/cap.c#L69-L174">cap.c:L69–174</a> 实现上述检查：权利位必须覆盖请求；frame 是完整包含而非相交；pid 对象还必须匹配当前 uuid，所以旧 cap 不会因 pid slot 复用而授权给新进程。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/cap.c#L248-L289">L248–289</a> 在 exec 时先按 uid 给 root 或空 cnode，再按 executable 第一 token 匹配规则插入 cap。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/kernel/kernel/src/cap.c#L367-L385">L367–385</a> 的 grant 要求源 cap 有 CAP_GRANT（root 例外），目标权限只能缩减：mask 与源权限求交，结果为 0 拒绝。它不是“知道目标 pid 就能赋权”。</p>
+        <div class="note-warn"><p>CAP_ROOT 是内核签发且不可 mint 的全权限绕过；exec 时 uid ≤ 0 也会重建 root capset。策略文件中的 CAP_ROOT 是 root 所有的配置级显式委托，不等于任意用户都能自行制造。</p></div>
+      </section>
+
+      <section id="userland" class="chapter" tabindex="-1">
+        <span class="chapter-number">05 / USERLAND &amp; VFS</span>
+        <h2>从 pid 0 到路径解析：core 管身份，vfsd 管名字与引用</h2>
+        <p class="chapter-intro">内核加载 init 后，微内核不再替应用解释“文件”“当前目录”或“服务名”。这些概念由用户态 core、vfsd 和具体文件系统守护进程共同实现。</p>
+
+        <h3>5.1 init 的启动次序</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/init/init.c#L480-L498">init.c:L480–498</a> 先限制 pid 0/root，随后依次 <code>run_before_vfs("/sbin/core")</code> 和 <code>run_before_vfs("/sbin/vfsd")</code>。这里的“before VFS”不是说它们不通信，而是 ELF 还由 init 直接从启动存储读取：<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/init/init.c#L48-L91">L48–91</a> 将 ELF 复制到 shm，再发 <code>SYS_EXEC_ELF</code>；异步模式用 <code>ipc_wait_ready</code> 等服务注册完成。</p>
+        <p>rootfs 就绪后，<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/init/init.c#L402-L449">L402–449</a> 通过 <code>/bin/shell /etc/initN.rd</code> 执行启动脚本，并最终执行 <code>/etc/init.rd</code>。若有 cap.json，先安装策略再以 uid/gid 1 运行；否则保持 root。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/system/etc/basic/init.rd#L1-L12">virt 的 basic/init.rd:L1–12</a> 最终启动 sessiond 和 tty 会话，串口登录后进入 shell。</p>
+
+        <h3>5.2 core 的服务注册为什么存 pid + uuid</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/core/core.c#L53-L92">core.c:L53–92</a> 的注册表 value 不只是 pid，还包括 uuid。查询时 <code>proc_check_uuid</code> 验证该 slot 仍是同一代进程；否则返回 -1，防止客户端把请求发给复用 pid 的陌生人。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/core/core.c#L155-L216">L155–216</a> 注册时先清掉死 owner 的服务名，并限制全局 64 个、单 owner 8 个、名字 64 字节。若名字已存在，只允许同 pid+uuid 刷新，或旧 owner 已死后的新进程接管；活跃 owner 不可被抢注。这里把“可恢复重启”和“防劫持”放在同一个判断里。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/core/core.c#L800-L828">L800–828</a> 的主循环先跑非阻塞 IPC 服务，再发 SYS_CORE_READY；之后接收进程事件。事件处理期间暂时禁用 core 的 IPC 入口，向外通知 vfsd/logd 时再短暂打开，避免嵌套请求在 core 的 hashmap/allocator 半更新状态重入。</p>
+
+        <h3>5.3 VFS 请求落到不同层次</h3>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="VFS 请求层次">
+          <table>
+            <caption>路径、fd 与 mount 的下游</caption>
+            <thead><tr><th scope="col">请求</th><th scope="col">vfsd 做什么</th><th scope="col">谁完成真实 I/O</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><code>VFS_GET_BY_NAME</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/vfsd/handlers.c#L9-L29">handlers.c:L9–29</a> 把字符串解析成 node_id，读锁下取节点并填 fsinfo。</td><td>目录树可能由某个 mount driver 懒加载；vfsd 返回的是命名空间对象。</td></tr>
+              <tr><th scope="row"><code>VFS_OPEN</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/vfsd/handlers.c#L266-L350">handlers.c:L266–350</a> 按请求 flags 检查 R/W 权限，创建或复用 fd，必要时处理匿名节点。</td><td>返回的 fd 仍指向 node/mount；read/write 再路由到对应驱动。</td></tr>
+              <tr><th scope="row"><code>VFS_MOUNT</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/vfsd/mount.c#L116-L169">mount.c:L116–169</a> 校验结构、分配 mount slot、记录 owner/org/node，再把新根链接到命名空间。</td><td>mount 后的节点由注册该 mount 的用户态文件系统进程服务。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/vfsd/vfsd.c#L38-L65">vfsd.c:L38–65</a> 启动时先向 core 注册 <code>IPC_SERV_VFS</code>，再初始化 mount 表、每任务 fd 表、节点 hash、驱动异步 worker 和读写锁，最后以 <code>IPC_MULTI_TASK</code> 运行。主上下文真实 <code>proc_block</code>，worker 处理请求，不是空转轮询。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/basic/sys/vfsd/handlers.c#L680-L783">handlers.c:L680–783</a> 是总路由：open/mount/node/cache/process 各命令分派到具体 handler。只有 core 的 pid 能提交 VFS_PROC_CLONE/EXIT，防止普通进程伪造生命周期通知删除他人 fd。</p>
+        <div class="note-ask"><p>把 <code>cat /etc/passwd</code> 拆成系统边界：shell 先解析路径，vfsd 找 node 和 mount，ext 文件系统进程读取块并返回数据，vfsd 写入 shell 的回复，shell 再写 stdout。内核不解析 ext 目录，也不替 shell 拼输出。</p></div>
+      </section>
+
+      <section id="graphics" class="chapter" tabindex="-1">
+        <span class="chapter-number">06 / XSERVERD &amp; COMPOSITING</span>
+        <h2>一帧像素的热路径：共享内存握手，脏区决定工作量</h2>
+        <p class="chapter-intro">已有 wiki 第 22 章提供完整图形课程；本节只深入当前源码的一条主路径：客户端发布 → xserverd 接收 → 合成 → 放行 → flush。重点核对“零拷贝”成立所需的同步条件，以及 dirty 如何影响性能与正确性。</p>
+
+        <h3>6.1 客户端发布不是发一条 UPDATE IPC</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/libs/x/src/xwin.c#L652-L774">xwin.c:L652–774</a> 先持 painting_lock 调 <code>on_repaint</code>，应用直接写共享工作区 <code>ws_g</code>。阻塞模式下，客户端记录当前<strong>线程</strong> id，发布 damage，清 painting，执行 release barrier，再置 <code>update_requested=1</code> 并 park。服务器合成完成前客户端不能继续写，因此服务器不需要复制整张快照。</p>
+        <p>异步模式 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/libs/x/src/xwin.c#L445-L483">xwin_flip_locked:L445–483</a> 仍写 ws_g，但显式复制到 ws_g2：只有 update_requested 为 0 才能覆盖交接缓冲；设置 front_index、清 painting、barrier、置 update_requested。若服务器还没消费，不能简单丢帧，<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/libs/x/src/xwin.c#L547-L587">L547–587</a> 在事件循环重试 pending present。</p>
+        <div class="note-pre"><p><strong>“零拷贝”有范围：</strong>阻塞模式合成器直读 ws_g，少了客户端到服务器的一张全帧复制；fps_async 为了客户端不被阻塞，仍支付 ws_g → ws_g2 的复制。最后合成结果写显示缓冲，也不是所有路径都零内存流量。</p></div>
+
+        <h3>6.2 接收与放行之间隔着真正的读者</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xwin.c#L663-L686">xserverd/xwin.c:L663–686</a> 每步扫描窗口，看到 update_requested 后执行 acquire barrier；可见且有合成源才 <code>x_accept_update</code>，否则直接 commit 释放客户端。accept 只记录源 shm id、ready、计时并标脏，<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xwin.c#L566-L583">L566–583</a> 明确不复制。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xwin.c#L597-L618">x_update_commit:L597–618</a> 必须在最后一个读者之后：清 update_requested，阻塞模式按 update_pid 精确唤醒，异步模式则允许下一次 flip。若在 poll 时提前放行，客户端会马上写下一帧，合成器与 xwm 就会读到撕裂像素。</p>
+
+        <h3>6.3 脏区传播与 <code>x_repaint</code></h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xwin.c#L400-L445">mark_dirty:L400–445</a> 从变化窗口沿 Z 序向上求交，给遮挡区域的上方窗口打 dirty_mark；若上方不透明窗口完全盖住检查矩形，可以停止继续向上传播。半透明窗口或需要背景特效时会升级成 display 级重建，不能把“窗口 dirty”永远等同于“只画一个矩形”。</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="x_repaint 逐段">
+          <table>
+            <caption>当前 <code>x_repaint</code> 主路径（xrepaint.c:L294–595）</caption>
+            <thead><tr><th scope="col">行段</th><th scope="col">动作与状态</th><th scope="col">正确性 / 性能理由</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrepaint.c#L294-L374">L294–374</a></th><td>检查 need_repaint、首帧 ready 和画家中途状态；执行 x_prepare_repaint，再清 need_repaint。</td><td>读取中的客户端缓冲不能合成；等待有上限，避免一个进程拖死全屏。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrepaint.c#L376-L432">L376–432</a></th><td>先恢复旧光标和拖拽轮廓；display dirty 时画桌面，失败则保留 desktop_retry。</td><td>不把旧叠加层留在新帧上；没画成功就不伪装为可 flush。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrepaint.c#L434-L493">L434–493</a></th><td>自底向上遍历窗口；遮挡剔除，或 draw_win，再刷新上方阴影、收集 dirty，最后 commit。</td><td>跳过不可见工作；commit 在 draw_win 之后保证缓冲所有权。</td></tr>
+              <tr><th scope="row"><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrepaint.c#L495-L594">L495–594</a></th><td>叠加拖拽和光标；把最多 16 个 dirty rect 打包为 DISPLAY_DIRTY_MAX；设置 flush_inflight 与 pending_flush。</td><td>只推变化矩形；单槽 dirty list 不被光标快速路径覆盖。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrepaint.c#L11-L82">L11–82</a> 的矩形算法先裁屏、去包含、对相交/相邻矩形做级联合并，再按“合并后新增面积最小”把超额矩形装入有限槽位。这里牺牲一部分矩形精度换取更少推屏区域，但不能漏掉变化像素。</p>
+
+        <h3>6.4 draw_win 与锁外 flush</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xrender.c#L524-L628">xrender.c:L524–628</a> 先准备背景与装饰，再确定本次 damage。工作区来自客户端发布缓冲，装饰环通常来自 frame_g；alpha/backdrop 有效时只混合一次，避免 alpha 叠加使阴影逐帧变黑。完全无装饰的窗口可以直拷工作区，不分配显示大小的 frame_g。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/system/xwin/drivers/xserverd/xserver_dev.c#L311-L395">xserver_dev.c:L311–395</a> 在服务器锁内 poll 和 repaint，在锁外执行阻塞 <code>display_flush</code>。flush_inflight 防止输入线程的光标快速路径同时改写 scan-out 和 ctrl dirty list；锁外等待又避免显示驱动推帧的几毫秒卡住所有输入与窗口命令。</p>
+        <div class="note-ask"><p>把一次鼠标移动和一次文字刷新对比：前者可走光标快速路径的小矩形；后者需要客户端发布工作区并走合成。两者最终都受 display busy / flush_inflight 约束，性能优化不能以跳过所有权检查为代价。</p></div>
+        <p>更完整的窗口装饰、alpha 路径和时序常量在 <a href="../wiki/22-xserverd-render.zh.md">已有《xserverd 合成器》教程</a>，本页不复制整章，以上覆盖的是当前 UPDATE → repaint → flush 核心调用链。</p>
+      </section>
+
+      <section id="edge" class="chapter" tabindex="-1">
+        <span class="chapter-number">07 / EDGE INFERENCE &amp; RECOVERY</span>
+        <h2>把一次客体验证还原成可核对的命令与状态</h2>
+        <p class="chapter-intro">本节的“通过”均指 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/plan/handoff-205.md#L27-L56">handoff-205:L27–56</a> 所记录的 <code>0bd1f2b6</code> 历史干净克隆验证。当前源码怎样实现则由固定提交直接证明；本次没有重新运行客体。</p>
+
+        <h3>7.1 runner 在启动前固定了什么</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_edge202_guest.py#L40-L88">run_edge202_guest.py:L40–88</a> 要求 source-dir、image 和一个尚不存在的 output-dir，防止覆盖旧证据。随后记录主仓版本、镜像/kernel/model/cubin SHA-256、固定输入及其 SHA、参考 IDs、精确零差异判据，以及 QEMU 的 TCG/cortex-a72/8192 MiB/4 vCPU/snapshot/无端口转发配置。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_edge202_guest.py#L89-L110">L89–110</a> 构造合法命令：</p>
+        <div class="code-block">
+          <p class="code-caption" id="edge-command-caption">同一次启动中重复执行的合法推理命令</p>
+          <pre role="region" aria-labelledby="edge-command-caption" tabindex="0"><code>/bin/llm --gen-ids /m.gguf 1,5,9 3 --cubin /lib/kuda/ops.cubin --ctx 8</code></pre>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/bench/cold_boot.py#L26-L104">cold_boot.py:L26–104</a> 通过 PTY 启动真实 <code>make run-headless</code>，逐项覆写 HOME、TCG、CPU、内存、snapshot、root image 和空 host forwarding。<code>command</code> 发送文本后等待真实 shell prompt，保存 elapsed_ns 与清理 ANSI 后的输出；原始串口字节仍另行保留。</p>
+        <div class="note-warn"><p>当前 runner 在 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_edge202_guest.py#L164-L169">L164–169</a> 直接写 <code>--output-dir/result.json</code> 和 <code>--output-dir/serial.txt</code>。例如指定 <code>--output-dir /tmp/ewokos-edge-check</code> 时，机器可读结果就是 <code>/tmp/ewokos-edge-check/result.json</code>，不要额外拼接 <code>guest/</code>。</p></div>
+
+        <h3>7.2 CLI：错误分别在哪一层被拒绝</h3>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="边缘推理成功与错误分支">
+          <table>
+            <caption><code>projects/llm/bin/llm/llm.c</code> 的 genids 分支</caption>
+            <thead><tr><th scope="col">输入</th><th scope="col">判断位置与副作用</th><th scope="col">外部结果</th></tr></thead>
+            <tbody>
+              <tr class="pass"><th scope="row"><code>1,5,9</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/bin/llm/llm.c#L1108-L1172">L1108–1172</a> 解析三个 int，加载模型，设置 p.max_tokens=3 和输出数组，调用 llm_generate_ids。</td><td><code>genids: rc=0</code>，打印 <code>ids: 177 106 177</code>（历史实测）。</td></tr>
+              <tr class="caution"><th scope="row"><code>1,bad,9</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/bin/llm/llm.c#L1115-L1132">L1115–1132</a> 的 <code>strtol</code> 在 bad 处没有前进，立即返回。</td><td><code>rc=1 invalid input</code>；尚未调用 llm_load，不分配模型/KV。</td></tr>
+              <tr class="caution"><th scope="row"><code>1,256,9</code></th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/bin/llm/llm.c#L1133-L1143">L1133–1143</a> 先加载模型取得 n_vocab，再逐项检查；256 超出该微型模型的 256 项词表。</td><td><code>rc=1 token id 256 out of range</code>；先 llm_free，再退出。</td></tr>
+              <tr class="caution"><th scope="row"><code>/etc/passwd</code> 作为模型</th><td><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L3006-L3039">engine/llm.c:L3006–3039</a> 的 <code>gguf_open</code> 失败，打印 cannot parse；CLI 收到 NULL。</td><td><code>cannot parse GGUF</code> + <code>rc=1 load failed</code>；不进入 KUDA 初始化和生成。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>runner 对这些外部标记逐项断言：<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_edge202_guest.py#L112-L139">run_edge202_guest.py:L112–139</a>。之后再次执行合法命令，并把第一次与恢复的 ids 行做列表级相等比较，不能只看到“又运行了一次”就判通过。</p>
+        <div class="note-pre"><p><strong>恢复的真实边界：</strong>每条 <code>/bin/llm</code> 命令都是同一 shell 启动的新进程。失败进程退出并释放资源，shell、vfsd 和其他服务仍活着；恢复进程重新加载同一个已知好模型并输出相同 IDs。它不是“在崩溃的 llm 进程内修复损坏状态”。</p></div>
+
+        <h3>7.3 为什么是 <code>177 106 177</code>：三步 argmax，而非查找表</h3>
+        <p>静态读取随仓库微型 GGUF 得到：Llama 架构、2 层、embedding=256、FF=512、8 个 Q head、2 个 KV head、head_dim=64、上下文 8；模型 SHA-256 为 <code>f045492d…a861</code>。词表是 256 项，因此 id 256 非法。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/models/edge202-llama-q4k-q6k.gguf">模型二进制</a> 与 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/plan/handoff-205.md#L45-L54">历史哈希记录</a> 一致。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L2746-L2779">generate_ids:L2746–2779</a> 先检查 prompt + max_new 不超过 ctx；本次 <span class="mono">3 + 3 = 6 ≤ 8</span>。默认 temperature=0，所以走 argmax。prefill 依次处理 1、5、9，前两个只更新 KV，最后一个还产生 logits。</p>
+        <div class="formula" role="region" aria-label="固定输入的三步生成递推" tabindex="0">
+          <math><msub><mi>t</mi><mn>0</mn></msub><mo>=</mo><mi>argmax</mi><mo>(</mo><msub><mi>F</mi><mi>θ</mi></msub><mo>(</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>9</mn><mo>)</mo><mo>)</mo><mo>=</mo><mn>177</mn></math><br>
+          <math><msub><mi>t</mi><mn>1</mn></msub><mo>=</mo><mi>argmax</mi><mo>(</mo><msub><mi>F</mi><mi>θ</mi></msub><mo>(</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>9</mn><mo>,</mo><mn>177</mn><mo>)</mo><mo>)</mo><mo>=</mo><mn>106</mn></math><br>
+          <math><msub><mi>t</mi><mn>2</mn></msub><mo>=</mo><mi>argmax</mi><mo>(</mo><msub><mi>F</mi><mi>θ</mi></msub><mo>(</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>9</mn><mo>,</mo><mn>177</mn><mo>,</mo><mn>106</mn><mo>)</mo><mo>)</mo><mo>=</mo><mn>177</mn></math>
+        </div>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L2813-L2833">L2813–2833</a> 把每轮 token 写入 out_ids；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L2894-L2933">L2894–2933</a> 再把刚生成的 token 送回 <code>step(tok, pos++)</code>，所以下一步看到更新后的 KV。CLI 在 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/bin/llm/llm.c#L1144-L1166">L1144–1166</a> 强制 ignore_eos，确保为了测试输出恰好三个新 ID，而非在 EOS 提前停止。</p>
+        <div class="note-warn"><p>这些等式压缩了完整的 transformer 计算，不表示“输入 9 永远映射 177”。它们只在固定模型哈希、固定上下文、greedy/ignore_eos 和当前实现下成立。网页不伪造每一维 logits；可复核的是生成递推、模型身份和历史精确输出。</p></div>
+
+        <h3>7.4 <code>step</code>：形状、KV 和残差怎样汇合</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L1299-L1373">engine/llm.c:L1299–1373</a> 非 Gemma4 路径先取 token embedding，得到 <code>[E]</code>；每层 Q 为 <code>[n_head×head_dim]</code>，K/V 为 <code>[n_head_kv×head_dim]</code>，K/V 直接写入该层 pos 对应的 KV cache。随后 RoPE、GQA、输出投影形成 <code>[E]</code> 的 attention 结果。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L1374-L1425">L1374–1425</a> 将 attention 结果与残差汇合，经过 FFN gate/up、SiLU 乘积和 down 投影，再与下一层 residual/norm 汇合。最后一层产生 <code>[n_vocab]</code> logits；greedy 路径可直接在设备上 argmax 并只读回一个 int，普通路径则读回完整 logits。优化融合改变了 launch 组合，但不能改变这一数据流。</p>
+
+        <h3>7.5 KUDA 在这条链里做什么，又不做什么</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/llm/libs/engine/src/llm.c#L2541-L2634">kuda_setup:L2541–2634</a> 初始化设备、context 和 stream，加载 cubin，再按名字取得 RMSNorm、GEMV、RoPE、attention 等函数。设备为 0 会失败；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/kuda/libs/kuda/src/api.c#L87-L104">api.c:L87–104</a> 在 BSP probe 为 0 时明确回退到 CPU simulation backend，不应把该结果写成“GPU 加速”。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/kuda/libs/kuda/src/module.c#L96-L167">module.c:L96–167</a> 从文件读出最多 64 MiB 的镜像，校验并交给后端；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/kuda/libs/kuda/src/module.c#L177-L209">L177–209</a> 按 kernel 名查表并为每个 kernel 复用一个函数句柄。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/kuda/libs/kuda/src/launch.c#L89-L171">launch.c:L89–171</a> 再校验 grid/block、共享内存、context 和 stream，把参数按 BSP 声明的 offset/size 打包成零填充窗口，最后交给后端 launch。</p>
+        <p>因此真实调用链是 <code>llm_load → kuda_setup → kuModuleLoad/GetFunction → step → kuLaunchKernel → CPU 模拟或 BSP 后端</code>，不是从 <code>projects/kuda</code> 目录名推出来的“所有 LLM 都自动走 CUDA”。KUDA 的 API 子集、CPU 模拟器与硬件边界另见 <a href="../wiki/28-kuda.zh.md">已有 KUDA 教程</a>。</p>
+
+        <h3>7.6 logout 与 QEMU 正常退出</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_edge202_guest.py#L141-L169">runner:L141–169</a> 在恢复成功后向 shell 发送 <code>exit</code>，等待重新出现 login prompt，再发送 QEMU 控制台 Ctrl-A X。它等待进程退出并要求 returncode==0，最后才把 record.status 改为 pass。任何异常都会记录类型、写 serial/result，并尝试 abort，而不是留下“看似成功”的半截 JSON。</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="历史客体闭环步骤">
+          <table>
+            <caption>历史 <code>0bd1f2b6</code> 验证序列与对应断言</caption>
+            <thead><tr><th scope="col">顺序</th><th scope="col">客体动作</th><th scope="col">通过条件</th></tr></thead>
+            <tbody>
+              <tr><th scope="row" class="numeric">1</th><td>冷启动，guest 登录</td><td>出现 login 与 shell prompt，<code>EDGE202_COLD_BOOT_OK</code></td></tr>
+              <tr><th scope="row" class="numeric">2</th><td>第一次合法推理</td><td><code>ids: 177 106 177</code> + <code>genids: rc=0</code></td></tr>
+              <tr><th scope="row" class="numeric">3</th><td>malformed / 256 / 非法模型</td><td>三类各自精确错误标记，不以通用失败替代</td></tr>
+              <tr><th scope="row" class="numeric">4</th><td>再次合法推理</td><td>输出 IDs 与第一次逐行、逐项相同</td></tr>
+              <tr><th scope="row" class="numeric">5</th><td>shell exit → login → Ctrl-A X</td><td>QEMU returncode 0，record status=pass</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="performance" class="chapter" tabindex="-1">
+        <span class="chapter-number">08 / PERFORMANCE &amp; EVIDENCE</span>
+        <h2>性能不是一个百分数：先核对入口、方向和 Guard</h2>
+        <p class="chapter-intro">下面数字来自 README 与 handoff 的冻结记录，不是本页重新测量。它们分别属于 AArch64 QEMU virtfs、Linux x86_64 Qwen CPU 和 macOS arm64 CPU fragment，不可拼成“全平台普遍提速”。</p>
+
+        <h3>8.1 virtfs：测量的是带逐块校验的暖缓存读取</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/bench/sysbench.c#L134-L179">sysbench.c:L134–179</a> 每次 pass 先 lseek 到 0，再按 4096 字节读取 1 MiB fixture，并逐块 memcmp；一个样本包含 8 个 pass，即 8 MiB。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/bench/run_baseline.sh#L199-L207">run_baseline.sh:L199–207</a> 分别运行原始镜像和注入 sysbench 的副本；<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/bench/summarize_baseline.py#L129-L150">summarize:L129–150</a> 要求每次启动每项有 5 个样本。</p>
+        <p>底层 <a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/porting.qemu/system/libs/arch_virt/src/virtfs.c#L276-L327">virtfs_read:L276–327</a> 在大请求时按传输能力增大 response buffer 和 max_chunk，循环发 TREAD，并验证 readlen 不超过请求、剩余和实际响应，再 memcpy。它不是把整个 1 MiB 当作一次 virtio 请求，也没有跳过 sysbench 的逐块校验。</p>
+        <div class="formula" role="region" aria-label="virtfs 提升计算" tabindex="0">
+          <math><mi>throughput</mi><mo>=</mo><mfrac><mrow><mi>bytes</mi><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow><mrow><mi>elapsed_ns</mi><mo>×</mo><msup><mn>2</mn><mn>20</mn></msup></mrow></mfrac></math><br>
+          <math><mi>improvement</mi><mo>=</mo><mfrac><mrow><mn>14.604884</mn><mo>−</mo><mn>7.691376</mn></mrow><mn>7.691376</mn></mfrac><mo>×</mo><mn>100</mn><mo>%</mo><mo>=</mo><mn>89.886491</mn><mo>%</mo></math>
+        </div>
+
+        <h3>8.2 Qwen CPU：同 IDs、同模型、同线程约束下的交错 A/B</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/run_qwen_cpu_perf.sh#L28-L74">run_qwen_cpu_perf.sh:L28–74</a> 每轮跑 5 对；AA 测自然波动，AB 测原版/当前。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/qwen_cpu_perf.py#L59-L140">qwen_cpu_perf.py:L59–140</a> 用 taskset 固定 CPU，清除 LLM_SPEC 等会改变路径的环境变量，采集 wall/RSS/contention，并要求 rc=0、returncode=0、12 个 prompt token、8 个输出 ID、7 个 decode steps 和精确 IDs。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/tools/edge/qwen_cpu_perf.py#L204-L262">L204–262</a> 分别计算吞吐和 decode 改善，同时要求 load/prefill/RSS 回退不超过 AA 噪声与 1% 容差。吞吐提升是 <span class="mono">(0.160300−0.147472)/0.147472 = 8.698600%</span>；decode 降低 8.002% 是冻结记录中的独立指标，不能仅由该吞吐比倒推出完全相同的数。</p>
+
+        <h3>8.3 macgl：fragment 时间必须和像素一起验收</h3>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/opengl/apps/macgl/Makefile#L59-L65">macgl/Makefile:L59–65</a> 用真实 GLES interpreter 构建宿主 shader test。<a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/opengl/apps/macgl/tests/shader_test.c#L50-L99">shader_test.c:L50–99</a> 将 <code>--measure=reference|optimized</code> 与全帧/参考目录参数分开，并交换 warmup 顺序，减少固定先后顺序偏差。</p>
+        <p><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/projects/opengl/apps/macgl/tests/shader_test.c#L100-L204">L100–204</a> 在 20 个时间点比较当前实现和原始实现，要求 float 精确一致；对 WebGL2 RGBA8 参照另算 RGB MAE，要求不超过 0.6/255 且没有通道误差大于 2。计时使用 CPU clock，打印 original/optimized；只有全部正确性检查也通过才打印 PASS。</p>
+        <div class="formula" role="region" aria-label="macgl 延迟改善计算" tabindex="0">
+          <math><mi>saved</mi><mo>=</mo><mn>326.338</mn><mo>−</mo><mn>247.372</mn><mo>=</mo><mn>78.966</mn><mtext> ms</mtext></math><br>
+          <math><mi>reduction</mi><mo>=</mo><mfrac><mn>78.966</mn><mn>326.338</mn></mfrac><mo>×</mo><mn>100</mn><mo>%</mo><mo>=</mo><mn>24.197611</mn><mo>%</mo></math>
+        </div>
+
+        <h3>8.4 冻结结果与不能推出的结论</h3>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="冻结性能结果">
+          <table>
+            <caption>历史 A/B 数据（数值保留 README 精度）</caption>
+            <thead><tr><th scope="col">维度与载体</th><th scope="col">原版 A</th><th scope="col">当前 B</th><th scope="col">变化</th><th scope="col">噪声带 / Guard</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">virtfs · AArch64 QEMU</th><td class="numeric">7.691376 MiB/s</td><td class="numeric">14.604884 MiB/s</td><td class="numeric">+89.886%</td><td>2.106618 MiB/s；逐块检查</td></tr>
+              <tr><th scope="row">Qwen3-4B Q4_K_M · Linux x86_64 CPU</th><td class="numeric">0.147472 tok/s</td><td class="numeric">0.160300 tok/s</td><td class="numeric">+8.699%；decode −8.002%</td><td>IDs、load/prefill/RSS、HTTP 恢复</td></tr>
+              <tr><th scope="row">macgl fragment · macOS arm64 CPU</th><td class="numeric">326.338 ms</td><td class="numeric">247.372 ms</td><td class="numeric">−78.966 ms / 24.198%</td><td>75.324 ms；配对、RSS、像素</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note-warn">
+          <p>噪声带是该宿主重复测量的 min/max、MAD 等经验阈值，不是统计置信区间，也不是物理板保证。README 所列上游 CUDA/TensorRT 和板卡数据仍是历史参照，本页没有重跑。本页静态源码基线是 <code>5837d74c</code>，后续文档提交不改动实现；完整克隆行为验证属于 <code>0bd1f2b6</code>；性能 A/B 是冻结记录，三者不混用。</p>
+        </div>
+      </section>
+
+      <section id="coverage" class="chapter" tabindex="-1">
+        <span class="chapter-number">09 / COVERAGE &amp; NEXT</span>
+        <h2>覆盖清单：哪些已逐段读，哪些只是导航</h2>
+        <p class="chapter-intro">“源码精读”不等于“整个仓库每一行都读过”。本节明确范围，避免把目录覆盖面误当成实现理解或实测覆盖面。</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="源码覆盖清单">
+          <table>
+            <caption>本页的真实覆盖范围</caption>
+            <thead><tr><th scope="col">路径</th><th scope="col">本页覆盖</th><th scope="col">未展开部分</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">构建与启动</th><td>QEMU system/kernel 配方、链接脚本、AArch64 boot.S、早期页表、kernel C 入口、loadinit、init 主路径</td><td>其他板卡的 EFI/PSCI 细节和 ARM32/RISC-V/x86 启动只作导航</td></tr>
+              <tr><th scope="row">内核核心</th><td>schedule/proc_switch、fork/COW、64 KiB map/resolve、SVC/IRQ、IPC 请求回复、Capability 检查与 grant</td><td>所有 signal/semaphore/shm/dma 分支、完整进程退出回收和 SMP 全部边界未逐行展开</td></tr>
+              <tr><th scope="row">用户态与图形</th><td>core 注册、VFS node/mount/fd 主路由、共享 UPDATE、x_repaint、draw_win、锁外 flush</td><td>xwm 策略、全部主题分支、输入协议和多显示器细节见已有教程</td></tr>
+              <tr><th scope="row">边缘计算</th><td>runner、genids 成功/三类失败、LLM prefill/decode、KUDA module/launch、恢复退出</td><td>其他模型家族、speculative decode 全部分支、真实 Adreno/GA10B 后端未在本页展开</td></tr>
+              <tr><th scope="row">性能与验证</th><td>virtfs、Qwen CPU、macgl 的测量入口和 Guard，历史 AArch64 闭环</td><td>物理板、CUDA/TensorRT、GPU lookups 未重新测；本页不补跑客体</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>沿既有中文教程继续，而不是重复造一份目录</h3>
+        <ul class="source-list">
+          <li><a href="../wiki/README.zh.md">教程总目录</a>：从裸机、异常、MMU、进程到库生态的循序渐进路线。</li>
+          <li><a href="../wiki/07-process.zh.md">进程与调度器</a>、<a href="../wiki/09-ipc.zh.md">IPC</a>、<a href="../wiki/21-capability.zh.md">Capability</a>：补足本页内核机制的更广背景。</li>
+          <li><a href="../wiki/11-init.zh.md">init 与 shell</a>、<a href="../wiki/10-filesystem.zh.md">文件系统</a>：继续读启动脚本和 ext/SD 路径。</li>
+          <li><a href="../wiki/22-xserverd-render.zh.md">xserverd 合成器</a>：完整装饰、alpha、光标与超时设计。</li>
+          <li><a href="../wiki/28-kuda.zh.md">KUDA 计算层</a>：API 子集、BSP、CPU 模拟器与硬件后端。</li>
+          <li><a class="source-ref" href="https://github.com/xinzhuwang-wxz/ewokos-learn/blob/5837d74c947942dd88e0b72e294a13014c93c65f/plan/handoff-205.md#L1-L75">plan/handoff-205.md</a>：历史干净克隆复验、性能复核与原始证据已清理的边界。</li>
+        </ul>
+
+        <h3>一份可执行的源码复核顺序</h3>
+        <ol>
+          <li>先打开固定提交，不从漂移的 main 开始；对照本页图 1 恢复启动链。</li>
+          <li>手算本页 64 KiB 地址例子，再换一组 VA/PTE 页基址重复一次。</li>
+          <li>在纸上画出 fork 后 P 页的 refs 和两次写故障，核对 refs==1 分支。</li>
+          <li>沿 runner 的五步序列逐条读 CLI 分支，说明每次失败发生在加载前、加载中还是生成前。</li>
+          <li>最后读性能脚本，区分测量入口、当前实现、历史数字与未测硬件。</li>
+        </ol>
+        <div class="note-ask"><p><strong>最终自测：</strong>只凭本页和固定源码，你应能解释为什么“微内核很小”并不等于“所有服务都没有状态”，以及为什么“失败后可恢复”必须同时检查新进程的输出、shell 会话和 QEMU 退出状态。</p></div>
+        <div class="next-links">
+          <a href="#content">回到开头</a>
+          <a href="https://github.com/xinzhuwang-wxz/ewokos-learn">返回 ewokos-learn 仓库</a>
+          <a href="../wiki/README.zh.md">打开已有中文教程</a>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p><strong>ewokos-learn 源码精读</strong> · 基于固定源码 <code>5837d74c947942dd88e0b72e294a13014c93c65f</code>。本页为静态阅读材料，无构建依赖；样式、脚本和示意图均在本目录内。历史实测归属已在正文标明。</p>
+  </footer>
+  <progress class="reading-progress" max="1" value="0" aria-label="阅读进度"></progress>
+</body>
+</html>
