@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ewokos-learn 源码精读图标">
+  <rect width="64" height="64" rx="14" fill="#102a3a"/>
+  <path d="M18 14h28v36H18z" fill="#eaf5f3" stroke="#73d4cd" stroke-width="2"/>
+  <path d="M24 24h16M24 31h16M24 38h11" stroke="#087e7a" stroke-width="3" stroke-linecap="round"/>
+  <path d="m39 43 5 5 8-10" fill="none" stroke="#a65a12" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
