@@ -1,0 +1,586 @@
+#include "x++/XWM.h"
+#include <stdio.h>
+#include <string.h>
+#include <font/font.h>
+#include <tinyjson/tinyjson.h>
+#include <graph/graph_image.h>
+#include <x++/X.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <ewoksys/vdevice.h>
+#include <ewoksys/klog.h>
+#include <sys/shm.h>
+
+using namespace Ewok;
+
+static inline bool edgeToEdgeState(int state) {
+	return state == XWIN_STATE_MAX;
+}
+
+static inline int effectiveFrameW(const xwm_theme_t& theme, int state) {
+	return edgeToEdgeState(state) ? 0 : theme.frameW;
+}
+
+static inline int effectiveShadow(const xwm_theme_t& theme, int state) {
+	return edgeToEdgeState(state) ? 0 : theme.shadow;
+}
+
+/*the border ring only sits in winr where getWinSpace reserved it: framed
+  windows only, and never edge-to-edge (maximized) ones. A frameless window
+  (XWIN_STYLE_NO_FRAME) carries no border, so its decoration rects start flush
+  at the window edge instead of being inset by frameW*/
+static inline int effectiveFrameWFor(const xwm_theme_t& theme, int style, int state) {
+	if((style & XWIN_STYLE_NO_FRAME) != 0)
+		return 0;
+	return effectiveFrameW(theme, state);
+}
+
+/*the shadow bands only sit in winr where getWinSpace reserved them: framed
+  windows only, and never edge-to-edge (maximized) ones. A frameless window
+  (XWIN_STYLE_NO_FRAME) carries no shadow - nothing may be subtracted from its
+  extents nor stamped onto its right/bottom edges*/
+static inline int effectiveShadowFor(const xwm_theme_t& theme, int style, int state) {
+	if((style & XWIN_STYLE_NO_FRAME) != 0)
+		return 0;
+	return effectiveShadow(theme, state);
+}
+
+/*-------get area functions.----------*/
+void XWM::getWinSpace(int style, int state, grect_t* xr, grect_t* winr) {
+	winr->x = xr->x;
+	winr->y = xr->y;
+	winr->w = xr->w;
+	winr->h = xr->h;
+
+	/*fullscreen windows fill the display edge to edge, so they get no title
+	  either; maximized ones keep theirs. A frameless window (NO_FRAME) keeps
+	  its title band too - only the border ring and shadow are dropped below*/
+	if((style & XWIN_STYLE_NO_TITLE) == 0) {
+		winr->y = xr->y - xwm.theme.titleH;
+		winr->h = xr->h + xwm.theme.titleH;
+	}
+
+	/*maximized and fullscreen windows fill the display edge to edge, so the
+	  frame and shadow have no room there and must not be counted into the
+	  outer size: otherwise the window overshoots the display and its
+	  right/bottom part gets cut away*/
+	int frameW = effectiveFrameW(xwm.theme, state);
+	int shadow = effectiveShadow(xwm.theme, state);
+
+	if((style & XWIN_STYLE_NO_FRAME) == 0) {
+		winr->x -= frameW;
+		winr->w += 2*frameW + shadow;
+		winr->y -= frameW;
+		winr->h += 2*frameW + shadow;
+	}
+}
+
+static void get_win_space(int style, int state, grect_t* xr, grect_t* winr, void* p) {
+	((XWM*)p)->__getWinSpace(style, state, xr, winr);
+}
+
+void XWM::getTitle(xinfo_t* info, grect_t* rect) {
+	int frameW = effectiveFrameWFor(xwm.theme, info->style, info->state);
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	rect->x = frameW;
+	rect->y = frameW;
+	rect->w = info->winr.w - frameW*2 - shadow;
+	rect->h = xwm.theme.titleH;
+}
+
+static void get_title(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getTitle(info, rect);
+}
+
+void XWM::getMin(xinfo_t* info, grect_t* rect) {
+	int frameW = effectiveFrameWFor(xwm.theme, info->style, info->state);
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	rect->x = info->winr.w - xwm.theme.titleH*2 - frameW - shadow;
+	rect->y = frameW;
+	rect->w = xwm.theme.titleH;
+	rect->h = xwm.theme.titleH;
+}
+
+static void get_min(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getMin(info, rect);
+}
+
+void XWM::getMax(xinfo_t* info, grect_t* rect) {
+	int frameW = effectiveFrameWFor(xwm.theme, info->style, info->state);
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	rect->x = info->winr.w - xwm.theme.titleH - frameW - shadow;
+	rect->y = frameW;
+	rect->w = xwm.theme.titleH;
+	rect->h = xwm.theme.titleH;
+}
+
+static void get_max(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getMax(info, rect);
+}
+
+void XWM::getClose(xinfo_t* info, grect_t* rect) {
+	int frameW = effectiveFrameWFor(xwm.theme, info->style, info->state);
+	rect->x = frameW;
+	rect->y = frameW;// - titleH;
+	rect->w = xwm.theme.titleH;
+	rect->h = xwm.theme.titleH;
+}
+
+void XWM::getFrame(xinfo_t* info, grect_t* rect) {
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	rect->x = 0;
+	rect->y = 0;// - titleH;
+	rect->w = info->winr.w - shadow;
+	rect->h = info->winr.h - shadow;
+}
+
+static void get_close(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getClose(info, rect);
+}
+
+static void get_frame(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getFrame(info, rect);
+}
+
+void XWM::getResize(xinfo_t* info, grect_t* rect) {
+	int rszW = X::hidpiSize(20);
+	int frameW = effectiveFrameWFor(xwm.theme, info->style, info->state);
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	rect->x = info->winr.w - rszW - frameW - shadow;
+	rect->y = info->winr.h - rszW - frameW - shadow;
+	rect->w = rszW + frameW;
+	rect->h = rszW + frameW;
+}
+
+static void get_resize(xinfo_t* info, grect_t* rect, void* p) {
+	((XWM*)p)->__getResize(info, rect);
+}
+
+void XWM::getMinSize(xinfo_t* info, int* w, int* h) {
+	(void)info;
+	*w = xwm.theme.titleH*5;
+	*h = xwm.theme.titleH*2;
+}
+
+static void get_min_size(xinfo_t* info, int* w, int* h, void* p) {
+	((XWM*)p)->__getMinSize(info, w, h);
+}
+
+/*-------draw functions.----------*/
+
+void XWM::drawDragFrame(graph_t* g, grect_t* r) {
+	int x = r->x;
+	int y = r->y;
+	int w = r->w - xwm.theme.shadow;
+	int h = r->h - xwm.theme.shadow;
+
+	int wd = xwm.theme.frameW;
+	if(wd <= 0)
+		wd = 2;
+	graph_frame(g, r->x-wd, r->y-wd, 
+			r->w+wd*2, r->h+wd*2, wd, 0x88ffffff, false);
+}
+
+static void draw_drag_frame(graph_t* g, grect_t* r, void* p) {
+	((XWM*)p)->__drawDragFrame(g, r);
+}
+
+void XWM::drawFrame(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, xinfo_t* info, grect_t* r, bool top) {
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+
+	if((info->style & XWIN_STYLE_NO_TITLE) == 0) {
+		graph_rect(frame_g, r->x, r->y, r->w, xwm.theme.titleH+xwm.theme.frameW, fg);
+	}
+
+	//win box
+	for(uint32_t i=0; i<xwm.theme.frameW; i++) {
+		graph_rect(frame_g, r->x+i, r->y+i, r->w-i*2, r->h-i*2, fg);
+	}
+}
+
+static void draw_frame(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawFrame(desktop_g, frame_g, ws_g, info, r, top);
+}
+
+void XWM::drawShadow(graph_t* desktop_g, graph_t* g, xinfo_t* info, bool top) {
+	/*a maximized window fills the display edge to edge: getWinSpace reserved
+	  no shadow band in its winr, so there is nowhere to put the shadow -
+	  drawing it would stamp the bands over the window's own right/bottom
+	  edge pixels (the title bar included)*/
+	int shadow = effectiveShadowFor(xwm.theme, info->style, info->state);
+	if(shadow == 0)
+		return;
+	/*the shadow lives in the right/bottom bands getWinSpace reserved in
+	  winr; the silhouette follows the theme's corner radius*/
+	uint32_t color = 0x88000000;
+	graph_shadow_round(g, 0, 0, info->winr.w, info->winr.h,
+			(int)xwm.theme.round, shadow, color);
+}
+
+void draw_shadow(graph_t* desktop_g, graph_t* g, xinfo_t* info, bool top, void* p) {
+	((XWM*)p)->__drawShadow(desktop_g, g, info, top);
+}
+
+static void release_window(ewokos_addr_t win, void* p) {
+	((XWM*)p)->__releaseWindow(win);
+}
+
+void update_theme(bool loadFromX, void* p) {
+	((XWM*)p)->__updateTheme(loadFromX);
+}
+
+static void draw_bg_effect(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, xinfo_t* info, bool top, void* p) {
+	((XWM*)p)->__drawBGEffect(desktop_g, frame_g, ws_g, info, top);
+}
+
+void XWM::drawTitle(graph_t* desktop_g, graph_t* g, xinfo_t* info, grect_t* r, bool top) {
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+	graph_fill_rect(g, r->x, r->y, r->w, xwm.theme.titleH, bg);//title box
+	graph_rect(g, r->x, r->y, r->w, xwm.theme.titleH, fg);//title box
+}
+
+static void draw_title(graph_t* desktop_g, graph_t* g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawTitle(desktop_g, g, info, r, top);
+}
+
+void XWM::drawMin(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
+	(void)info;
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+
+	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
+	graph_rect(g, r->x+4, r->y+r->h-8, r->w-8, 4, fg);
+}
+
+static void draw_min(graph_t* g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawMin(g, info, r, top);
+}
+
+void XWM::drawMax(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
+	(void)info;
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+
+	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
+	graph_rect(g, r->x+4, r->y+4, r->w-12, r->h-12, fg);
+	graph_rect(g, r->x+4, r->y+4, r->w-8, r->h-8, fg);
+}
+
+static void draw_max(graph_t* g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawMax(g, info, r, top);
+}
+
+void XWM::drawClose(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
+	(void)info;
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+
+	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
+	graph_rect(g, r->x+4, r->y+4, r->w-8, r->h-8, fg);
+}
+
+static void draw_close(graph_t* g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawClose(g, info, r, top);
+}
+
+void XWM::drawResize(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
+	(void)info;
+	if(!top)
+		return;
+	uint32_t fg, bg;
+	getColor(&fg, &bg, top);
+
+	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
+	graph_rect(g, r->x+3, r->y+3, r->w-6, r->h-6, fg);
+	graph_rect(g, r->x, r->y, r->w, r->h, fg);
+}
+
+static void draw_resize(graph_t* g, xinfo_t* info, grect_t* r, bool top, void* p) {
+	((XWM*)p)->__drawResize(g, info, r, top);
+}
+
+graph_t* XWM::genDesktopPattern(void) {
+	graph_t* g = graph_new(NULL, 64, 64);
+	if(g != NULL && g->buffer != NULL)
+		graph_draw_dot_pattern(g, 0, 0, g->w, g->h, xwm.theme.desktopBGColor, xwm.theme.desktopFGColor, 2, 1);
+	return g;
+}
+
+uint32_t XWM::getPatternMode(graph_t* g, float* scale) {
+	if(xwm.theme.desktopPatternMode != DESKTOP_PATTERN_AUTO)
+		return xwm.theme.desktopPatternMode;
+	
+	float scaleX = (float)g->w / desktopPattern->w;
+	float scaleY = (float)g->h / desktopPattern->h;
+	*scale = (scaleX > scaleY) ? scaleX : scaleY;
+
+	uint32_t patternMode = DESKTOP_PATTERN_TILE;
+	if(scaleX > 1.6 || scaleY > 1.6)
+		patternMode = DESKTOP_PATTERN_TILE;
+	else if(scaleX < 1.0 && scaleY < 1.0)
+		patternMode = DESKTOP_PATTERN_CENTER;
+	else {
+		float sc = scaleX / scaleY;
+		if(sc > 0.8 && sc < 1.2)
+			patternMode = DESKTOP_PATTERN_FIT;
+	}
+	return patternMode;
+}
+
+void XWM::drawDesktop(graph_t* g) {
+	uint32_t patternMode = xwm.theme.desktopPatternMode;
+	if(desktopPattern == NULL) {
+		desktopPattern = genDesktopPattern();
+	}
+	else {
+		float scale = 1.0;
+		patternMode = getPatternMode(g, &scale);
+		if(scale != 1.0 && !patternFit && patternMode == DESKTOP_PATTERN_FIT) {
+			// Calculate scale to fit desktop while maintaining aspect ratio
+			// Use the smaller dimension to ensure the pattern fills the entire screen
+			//graph_t * desktopPatternFit = graph_scale_fitf(desktopPattern, g->w, g->h);
+			graph_t * desktopPatternFit = graph_new_shm(g->w, g->h);
+			if(desktopPatternFit != NULL) {
+				graph_scale_fit_tof(desktopPattern, desktopPatternFit);
+				graph_free(desktopPattern);
+				desktopPattern = desktopPatternFit; 
+			}
+			patternFit = true;
+		}
+	}
+
+	if(desktopPattern == NULL || desktopPattern->buffer == NULL ||
+			desktopPattern->w <= 0 || desktopPattern->h <= 0) {
+		graph_clear(g, xwm.theme.desktopBGColor);
+		return;
+	}
+
+	// Calculate center of screen
+	int centerX = g->w / 2;
+	int centerY = g->h / 2;
+	
+	// Calculate starting position to center the pattern
+	// Align so that a pattern is centered at the screen center
+	int startX = centerX - (desktopPattern->w / 2);
+	int startY = centerY - (desktopPattern->h / 2);
+	
+	if(patternMode == DESKTOP_PATTERN_TILE) {
+		// Adjust to ensure we cover the entire screen by going backwards first
+		while(startX > 0) startX -= desktopPattern->w;
+		while(startY > 0) startY -= desktopPattern->h;
+		
+		// Tile from the adjusted start position to cover entire screen
+		for(int y = startY; y < g->h; y += desktopPattern->h) {
+			for(int x = startX; x < g->w; x += desktopPattern->w) {
+				graph_blt(desktopPattern, 0, 0, desktopPattern->w, desktopPattern->h,
+						g, x, y, desktopPattern->w, desktopPattern->h);
+			}
+		}
+	}
+	else if(patternMode == DESKTOP_PATTERN_CENTER ||
+			patternMode == DESKTOP_PATTERN_FIT) {
+		grect_t covered = {startX, startY, desktopPattern->w, desktopPattern->h};
+		grect_t bounds = {0, 0, g->w, g->h};
+		if(grect_insect(&bounds, &covered)) {
+			uint32_t bg = xwm.theme.desktopBGColor;
+			graph_set(g, 0, 0, g->w, covered.y, bg);
+			graph_set(g, 0, covered.y + covered.h, g->w, g->h-covered.y-covered.h, bg);
+			graph_set(g, 0, covered.y, covered.x, covered.h, bg);
+			graph_set(g, covered.x + covered.w, covered.y, g->w-covered.x-covered.w, covered.h, bg);
+		}
+		else
+			graph_clear(g, xwm.theme.desktopBGColor);
+		graph_blt(desktopPattern, 0, 0, desktopPattern->w, desktopPattern->h,
+				g, startX, startY, desktopPattern->w, desktopPattern->h);
+	}
+	else
+		graph_clear(g, xwm.theme.desktopBGColor);
+}
+
+static void draw_desktop(graph_t* g, void* p) {
+	((XWM*)p)->__drawDesktop(g);
+}
+
+void XWM::drawBGEffect(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, xinfo_t* info, bool top) {
+	if(top || xwm.theme.bgEffect == BG_EFFECT_NONE)
+		return;
+
+	/*desktop_g is either the whole display (the window sits at winr.x/winr.y
+	  inside it) or, when frame_blur is on, a clean window-local backdrop
+	  snapshot xserverd handed us whose (0,0) already maps to the window
+	  top-left. Pick the source origin accordingly: using winr.x/winr.y on
+	  the window-local backdrop sampled far outside it and left the effect
+	  misaligned with the window.*/
+	int sx = info->winr.x;
+	int sy = info->winr.y;
+	if(desktop_g->w == (int)info->winr.w && desktop_g->h == (int)info->winr.h) {
+		sx = 0;
+		sy = 0;
+	}
+
+	int w = (int)info->winr.w;
+	int h = (int)info->winr.h;
+
+	/*work on a private copy of the backdrop, never on desktop_g itself: the
+	  frame_blur snapshot is reused across frames, so blurring it in place
+	  would feed the previous blur back and smear a bit more every frame.*/
+	graph_t* bg = graph_new_shm(w, h);
+	if(bg == NULL)
+		return;
+	graph_blt(desktop_g, sx, sy, w, h, bg, 0, 0, w, h);
+
+	/*blend the decorations/content already in frame_g over the backdrop copy,
+	  then run the effect over the blended picture*/
+	graph_blt_alpha(frame_g, 0, 0, w, h, bg, 0, 0, w, h, 0x88);
+
+	switch(xwm.theme.bgEffect) {
+		case BG_EFFECT_DOT:
+			graph_draw_dot_pattern(bg, 0, 0, w, h, 0x33ffffff, 0x33000000, 2, 1);
+			break;
+		case BG_EFFECT_GAUSSIAN:
+			graph_gaussian_blur(bg, 0, 0, w, h, 3);
+			break;
+		case BG_EFFECT_TRANSPARENT:
+		default:
+			break;
+	}
+
+	graph_blt(bg, 0, 0, w, h, frame_g, 0, 0, w, h);
+	graph_free(bg);
+}
+
+void XWM::getColor(uint32_t *fg, uint32_t* bg, bool top) {
+	if(top) {
+		*fg = xwm.theme.frameFGColor;
+		*bg = xwm.theme.frameBGColor;
+	}
+	else {
+		*fg = color_gray(xwm.theme.frameFGColor);
+		*bg = color_gray(xwm.theme.frameBGColor);
+		//*fg = graph_get_dark_color(xwm.theme.frameFGColor);
+		//*bg = graph_get_dark_color(xwm.theme.frameBGColor);
+	}
+}
+
+void XWM::updateTheme(bool loadFromX) {
+	if(loadFromX) {
+		int xserv_pid = dev_get_pid("/dev/x");
+		if(xserv_pid < 0)
+			return;
+
+		proto_t out;
+		PF->init(&out);
+		if(dev_cntl_by_pid(xserv_pid, X_DCNTL_GET_XWM_THEME, NULL, &out) != 0) {
+			PF->clear(&out);
+			return;
+		}	
+		proto_read_to(&out, &xwm.theme, sizeof(xwm_theme_t));
+		PF->clear(&out);
+	}
+
+	if(font != NULL) {
+		font_free(font);
+		font = NULL;
+	}
+ 	font = font_new(xwm.theme.fontName, true);
+
+	patternFit = false;
+	if(desktopPattern != NULL) {
+		graph_free(desktopPattern);
+		desktopPattern = NULL;
+	}
+	if(xwm.theme.patternName[0] != 0 && strcmp(xwm.theme.patternName, "none") != 0) {
+		char fname[FS_FULL_NAME_MAX+1] = {0};
+		x_get_theme_fname(X_THEME_ROOT, "xwm", xwm.theme.patternName, fname, FS_FULL_NAME_MAX);
+		graph_t* img = graph_image_new_bg(fname, xwm.theme.desktopBGColor);
+		if(img == NULL || img->buffer == NULL) {
+			if(img != NULL) graph_free(img);
+			return;
+		}
+		desktopPattern = graph_new_shm(img->w, img->h);
+		if(desktopPattern != NULL) {
+			memcpy(desktopPattern->buffer, img->buffer, img->w * img->h * 4);
+			graph_free(img);
+		}
+		else {
+			desktopPattern = img;
+		}
+	}
+}
+
+void XWM::loadTheme(const char* name) {
+	int xserv_pid = dev_get_pid("/dev/x");
+	if(xserv_pid < 0 || name == NULL || name[0] == 0) {
+		return;
+	}
+
+	proto_t in;
+	PF->init(&in)->adds(&in, name);
+	
+	if(dev_cntl_by_pid(xserv_pid, X_DCNTL_LOAD_THEME, &in, NULL) != 0) {
+		PF->clear(&in);
+		return;
+	}
+
+	if(dev_cntl_by_pid(xserv_pid, X_DCNTL_LOAD_XWM_THEME, &in, NULL) != 0) {
+		PF->clear(&in);
+		return;
+	}	
+	PF->clear(&in);
+
+	onLoadTheme();
+}
+
+XWM::XWM(void) {
+	font_init();
+	memset(&xwm, 0, sizeof(xwm_t));
+
+	desktopPattern = NULL;
+	patternFit = false;
+
+	xwm.theme.desktopBGColor = 0xff555588;
+	xwm.theme.desktopFGColor = 0xff8888aa;
+	xwm.theme.frameBGColor = 0xffaaaaaa;
+	xwm.theme.frameFGColor = 0xff222222;
+	xwm.theme.frameW = 2;
+	xwm.theme.titleH = 24;
+	font = NULL;
+
+	xwm.data = this;
+	xwm.get_win_space = get_win_space;
+	xwm.get_close = get_close;
+	xwm.get_max = get_max;
+	xwm.get_min = get_min;
+	xwm.get_title = get_title;
+	xwm.get_resize = get_resize;
+	xwm.get_min_size = get_min_size;
+	xwm.get_frame = get_frame;
+
+	xwm.draw_bg_effect = draw_bg_effect;
+	xwm.draw_frame = draw_frame;
+	xwm.draw_drag_frame = draw_drag_frame;
+	xwm.draw_close = draw_close;
+	xwm.draw_title = draw_title;
+	xwm.draw_min = draw_min;
+	xwm.draw_max = draw_max;
+	xwm.draw_resize = draw_resize;
+	xwm.draw_desktop = draw_desktop;
+	xwm.draw_shadow = draw_shadow;
+	xwm.update_theme = update_theme;
+	xwm.release_window = release_window;
+}
+
+XWM::~XWM(void) {
+	if(desktopPattern != NULL)
+		graph_free(desktopPattern);
+	if(font != NULL)
+		font_free(font);
+	font_quit();
+}
+
+void XWM::run(void) {
+	updateTheme(true);
+	xwm_run(&xwm);
+}

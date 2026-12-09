@@ -1,0 +1,249 @@
+include config.mk
+
+# Use bash so process substitution works for stderr filtering
+SHELL := /bin/bash
+
+LDS = mkos.lds.S
+
+# Detect the host OS so QEMU is given host-appropriate parameters.  macOS
+# (Darwin) uses the Cocoa display, Hypervisor.framework (hvf) acceleration and
+# the coreaudio backend; Linux and other hosts use GTK, KVM and PulseAudio.
+# HOST_OS is "macos" on Darwin, otherwise the lowercased `uname -s` (e.g.
+# "linux").  Every derived default below stays `?=`-overridable on the command
+# line, so e.g. cross-arch emulation on Linux can still force tcg:
+#   make run QEMU_RUN_ACCEL=tcg QEMU_RUN_CPU=cortex-a72
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+HOST_OS := macos
+else
+HOST_OS := $(shell echo '$(UNAME_S)' | tr 'A-Z' 'a-z')
+endif
+
+# Host-appropriate defaults for the GUI display backend, the audio backend and
+# (in the aarch64 block below) the hardware accelerator + CPU model.
+ifeq ($(HOST_OS),macos)
+# Plain cocoa (no zoom-to-fit), same reason as the gtk branch below:
+# zoom-to-fit keeps the window at the initial 640x480 console size and
+# scales the guest framebuffer into it (tiny UI / letterbox bars). Without
+# it the window resizes 1:1 to the ramfb resolution, which fits Mac screens
+# at the default 1280x720 guest setting. The View menu's "Zoom To Fit"
+# toggle remains available for oversized guest resolutions.
+QEMU_GUI_DISPLAY ?= cocoa
+QEMU_AUDIODEV ?= coreaudio
+QEMU_HOST_ACCEL ?= hvf
+QEMU_HOST_CPU ?= host
+QEMU_MEM ?= 8192
+else
+# Plain gtk (no zoom-to-fit): zoom-to-fit pins the window at the initial
+# console size and scales the guest framebuffer into it, so once fbdisplayd
+# programs ramfb with /etc/display.json's resolution the UI shows up tiny
+# and letterboxed (black bars) in the stale-aspect window. Without it the
+# GTK window resizes to the guest resolution, matching the system setting.
+# show-menubar=off drops the in-window QEMU menu bar so the window is
+# exactly the guest framebuffer. Override with
+# QEMU_GUI_DISPLAY=gtk,zoom-to-fit=on when the guest resolution is larger
+# than the host monitor.
+QEMU_GUI_DISPLAY ?= gtk,show-menubar=off
+QEMU_AUDIODEV ?= pa
+# KVM is not always usable on a Linux/other host: it needs the host CPU arch to
+# match the aarch64 guest, an accessible /dev/kvm (user in the kvm group) and,
+# inside a VM, nested virtualisation.  When any of those is missing QEMU aborts
+# with "could not access kvm kernel module".  List tcg as a fallback so QEMU
+# tries kvm first and silently drops to TCG otherwise.  -cpu max is valid under
+# both accelerators (unlike -cpu host, which is KVM-only), so the same command
+# line works whether or not kvm is available.
+QEMU_HOST_ACCEL ?= kvm:tcg
+QEMU_HOST_CPU ?= max
+# Guest RAM defaults to 8 GB on both macOS and Linux. A TCG fallback on a
+# Linux host must reserve the whole guest RAM in host memory up front and can
+# fail with "cannot set up guest memory 'mach-virt.ram': Cannot allocate memory".
+# On memory-constrained hosts, lower it explicitly (e.g. make run QEMU_MEM=2048).
+QEMU_MEM ?= 8192
+endif
+
+# Filter out harmless macOS Input Method Kit (IMK) console spam from QEMU's
+# Cocoa display backend, e.g. "error messaging the mach port for
+# IMKCFRunLoopWakeUpReliable". The serial console uses stdout, so filtering
+# stderr keeps real QEMU errors visible while dropping this noise.  Only
+# relevant on macOS; left empty elsewhere so no grep subprocess is spawned.
+ifeq ($(HOST_OS),macos)
+QEMU_STDERR_FILTER = 2> >(grep -v 'IMKCFRunLoopWakeUpReliable' >&2)
+else
+QEMU_STDERR_FILTER =
+endif
+
+ifeq ($(ARCH), aarch64)
+	OS_IMG = kernel8.img
+	OS_ELF = kernel8.elf
+	QEMU_CMD = qemu-system-aarch64
+	# The virt BSP hardcodes 8 GB of physical RAM (bsp/hw_info_arch.c) and only
+	# clamps it to MAX_USABLE_MEM_SIZE, so the size the kernel actually maps is
+	# MAX_USABLE_MEM_SIZE -- NOT whatever QEMU's -m provides.  Derive it from
+	# QEMU_MEM so the kernel maps exactly the RAM QEMU backs; otherwise a smaller
+	# -m (e.g. QEMU_MEM=2048 on a memory-constrained Linux/TCG host) leaves
+	# init_allocable_mem() walking
+	# page tables past the backed RAM and hanging right after the
+	# "remapping kernel mem ... [OK]" line.  Changing QEMU_MEM therefore REQUIRES
+	# rebuilding kernel8.img (make) before make run.
+	# QEMU's emulated devices DMA through the emulator's cacheable host
+	# mapping, so guest DMA buffers must stay cacheable too: a Non-cacheable
+	# guest alias never sees used-ring writes left dirty in host CPU caches
+	# under KVM (userspace virtio would time out on every request).
+	ARCH_CFLAGS = -Wa,-march=armv8-a -DVIRT_GICV3 -DMAX_USABLE_MEM_SIZE='($(QEMU_MEM)ull*MB)' -DPTE_ATTR_SYS_DMA=PTE_ATTR_WRBACK
+	ifeq ($(PAGE_SIZE),64k)
+		QEMU_RUN_ACCEL ?= tcg
+		QEMU_RUN_CPU ?= cortex-a72
+		QEMU_GUI_ACCEL ?= tcg
+		QEMU_GUI_CPU ?= cortex-a72
+	else
+		QEMU_RUN_ACCEL ?= $(QEMU_HOST_ACCEL)
+		QEMU_RUN_CPU ?= $(QEMU_HOST_CPU)
+		QEMU_GUI_ACCEL ?= $(QEMU_HOST_ACCEL)
+		QEMU_GUI_CPU ?= $(QEMU_HOST_CPU)
+	endif
+	# The aarch64 BSP uses the GICv3 redistributor + ICC_* sysreg interface
+	# (bsp/gic_v3.c).  QEMU's virt default is GICv2 for both hvf and TCG, which
+	# has no redistributors and no ICC sysregs: every ICC access takes an
+	# undefined-instruction trap (EC=0).  Force gic-version=3.  Do NOT add
+	# virtualization=on: it switches QEMU's PSCI conduit from HVC to SMC and
+	# the BSP's HVC CPU_ON would trap to an uninstalled EL2 vector.
+	QEMU_RUN_FLAGS = -M $(QEMU_MACHINE),highmem=on,gic-version=3,accel=$(QEMU_RUN_ACCEL) -cpu $(QEMU_RUN_CPU) -m $(QEMU_MEM) \
+		-serial mon:stdio -nographic
+	QEMU_GUI_FLAGS = -M $(QEMU_MACHINE),highmem=on,gic-version=3,accel=$(QEMU_GUI_ACCEL) -cpu $(QEMU_GUI_CPU) -m $(QEMU_MEM) \
+		-serial mon:stdio -device ramfb \
+		-display $(QEMU_GUI_DISPLAY)
+else
+	OS_IMG = kernel7.img
+	OS_ELF = kernel7.elf
+	QEMU_CMD = qemu-system-arm
+	# ARM32 uses the GICv2 MMIO driver from kernel/platform/arm; the
+	# AArch64-only ICC system-register driver is not part of this build.
+	QEMU_RUN_FLAGS = -M $(QEMU_MACHINE),gic-version=2 -cpu cortex-a15 -m 1024 -serial mon:stdio -nographic
+	QEMU_GUI_FLAGS = -M $(QEMU_MACHINE),gic-version=2 -cpu cortex-a15 -m 1024 -serial mon:stdio -device ramfb \
+		-display $(QEMU_GUI_DISPLAY)
+	ARCH_CFLAGS = -march=armv7ve -DEWOKOS_MACHINE_VIRT_ARM32
+endif
+
+ifeq ($(SMP), yes)
+	QEMU_RUN_FLAGS += -smp 4
+	QEMU_GUI_FLAGS += -smp 4
+endif
+
+EWOKOS_ROOT_DIR = ../..
+MACHINE = virt
+FINAL_SYS_DIR = ../system
+
+ifeq ($(QEMU_DISPLAY_OPTS),cocoa)
+QEMU_GUI_DISPLAY = cocoa,zoom-to-fit=on,zoom-interpolation=on
+endif
+
+QEMU_AUDIO_ENABLE ?= yes
+# Persist rootfs writes by default so ext2 changes made in the guest survive
+# reboot. Use `make ... QEMU_SNAPSHOT=yes` when a disposable session is needed.
+QEMU_SNAPSHOT ?= no
+QEMU_AUDIO_ID ?= audio0
+QEMU_AUDIO_ARGS = -audiodev $(QEMU_AUDIODEV),id=$(QEMU_AUDIO_ID)
+QEMU_HOSTFWD ?= hostfwd=tcp:127.0.0.1:2222-:22
+ifeq ($(strip $(QEMU_HOSTFWD)),)
+QEMU_NETDEV ?= user,id=net0
+else
+QEMU_NETDEV ?= user,id=net0,$(QEMU_HOSTFWD)
+endif
+QEMU_NET_DEVICE ?= virtio-net-device,netdev=net0
+
+
+ARCH_LD_FLAGS = --defsym=start_address=$(LOAD_ADDRESS)
+ifeq ($(ARCH),arm)
+ARCH_LD_FLAGS += --defsym=kernel_base=0x80000000
+else
+ARCH_LD_FLAGS += --defsym=kernel_base=0x4000000000
+endif
+ifeq ($(PAGE_SIZE),16k)
+ARCH_LD_FLAGS += --defsym=page_align_size=0x4000
+else ifeq ($(PAGE_SIZE),64k)
+ARCH_LD_FLAGS += --defsym=page_align_size=0x10000
+else
+ARCH_LD_FLAGS += --defsym=page_align_size=0x1000
+endif
+
+include make.bsp
+include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
+
+ifeq ($(ARCH),arm)
+QEMU_ARGS += -kernel $(OS_ELF)
+else
+QEMU_ARGS += -kernel $(OS_IMG)
+endif
+ifeq ($(QEMU_SNAPSHOT),yes)
+QEMU_ARGS += -snapshot
+endif
+QEMU_ROOT_IMAGE ?= $(FINAL_SYS_DIR)/root_$(ARCH).img
+QEMU_ARGS += -drive file=$(QEMU_ROOT_IMAGE),format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0
+QEMU_ARGS += -netdev $(QEMU_NETDEV) -device $(QEMU_NET_DEVICE)
+QEMU_ARGS += -fsdev local,id=fsdev0,path=$(HOME),security_model=none -device virtio-9p-device,fsdev=fsdev0,mount_tag=hostshare
+
+QEMU_GUI_ARGS = $(QEMU_ARGS) -device virtio-tablet-device -device virtio-keyboard-device
+ifeq ($(QEMU_AUDIO_ENABLE),yes)
+QEMU_GUI_ARGS += $(QEMU_AUDIO_ARGS) -device virtio-sound-device,audiodev=$(QEMU_AUDIO_ID)
+endif
+
+asm:
+	$(OBJDUMP) -D $(BUILD_DIR)/$(OS_ELF) > $(BUILD_DIR)/kernel.asm
+
+run: 
+	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_ARGS) $(QEMU_STDERR_FILTER)
+
+run-headless:
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) $(QEMU_ARGS) $(QEMU_STDERR_FILTER)
+
+run-gui:
+	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_ARGS) $(QEMU_STDERR_FILTER)
+
+run-gui-hvf:
+	$(MAKE) run-gui QEMU_GUI_ACCEL=hvf QEMU_GUI_CPU=host
+
+runasm: 
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) $(QEMU_ARGS) -d in_asm $(QEMU_STDERR_FILTER)
+
+debug:
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) -gdb tcp::26000 -S $(QEMU_ARGS) $(QEMU_STDERR_FILTER)
+
+debugasm:
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) -d in_asm -gdb tcp::26000 -S $(QEMU_ARGS) $(QEMU_STDERR_FILTER)
+
+gdb: 
+	echo "target remote :26000" > /tmp/gdbinit
+	arm-none-eabi-gdb $(BUILD_DIR)/$(OS_ELF) -x /tmp/gdbinit
+	#gdb-multiarch $(BUILD_DIR)/$(OS_ELF) -x /tmp/gdbinit #for ubuntu 18.04 without arm-none-eabi-gdb
+
+DT_OUT ?= build/dt
+DTC ?= dtc
+PYTHON ?= python3
+DTB = $(DT_OUT)/vm.dtb
+DTS = $(DT_OUT)/vm.dts
+ifeq ($(ARCH),aarch64)
+QEMU_DT_MACHINE ?= virt
+QEMU_DT_CPU ?= cortex-a72
+QEMU_DT_CORES ?= 4
+QEMU_DT_GIC ?= 3
+QEMU_DT_FLAGS = -M $(QEMU_DT_MACHINE),highmem=on,gic-version=$(QEMU_DT_GIC),accel=tcg \
+	-cpu $(QEMU_DT_CPU) -m $(QEMU_MEM) -smp $(QEMU_DT_CORES) \
+	-S -display none -serial none -monitor stdio
+dts:
+	@command -v $(QEMU_CMD) >/dev/null || { printf 'missing QEMU: $(QEMU_CMD)\n' >&2; exit 1; }
+	@command -v $(DTC) >/dev/null || { printf 'missing device tree compiler: $(DTC)\n' >&2; exit 1; }
+	@command -v $(PYTHON) >/dev/null || { printf 'missing Python: $(PYTHON)\n' >&2; exit 1; }
+	@mkdir -p $(DT_OUT)
+	@$(QEMU_CMD) --version > $(DT_OUT)/qemu-version.txt
+	@printf 'quit\n' | $(QEMU_CMD) $(QEMU_DT_FLAGS) -machine dumpdtb=$(DTB) > $(DT_OUT)/dump.log 2>&1 || { cat $(DT_OUT)/dump.log; exit 1; }
+	@$(DTC) -I dtb -O dts -o $(DTS) $(DTB) > $(DT_OUT)/decompile.log 2>&1 || { cat $(DT_OUT)/decompile.log; exit 1; }
+	@$(PYTHON) verify_virt_dt.py --reference vm.dts --actual $(DTS) --cpu $(QEMU_DT_CPU) --cores $(QEMU_DT_CORES) --gic $(QEMU_DT_GIC) --memory-mib $(QEMU_MEM)
+else
+dts:
+	@printf 'dts: only the AArch64 virt reference is supported; got ARCH=$(ARCH)\n' >&2
+	@exit 1
+endif
+
+clean: dt_clean
+dt_clean:
+	rm -rf $(DT_OUT)

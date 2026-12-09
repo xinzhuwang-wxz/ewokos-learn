@@ -1,0 +1,354 @@
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index eca3319e5..a363fa032 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -41,6 +41,7 @@ static uint32_t supported_formats = BIT(VIRTIO_SND_PCM_FMT_S8)
+                                   | BIT(VIRTIO_SND_PCM_FMT_U8)
+                                   | BIT(VIRTIO_SND_PCM_FMT_S16)
+                                   | BIT(VIRTIO_SND_PCM_FMT_U16)
++                                  | BIT(VIRTIO_SND_PCM_FMT_S24_3)
+                                   | BIT(VIRTIO_SND_PCM_FMT_S32)
+                                   | BIT(VIRTIO_SND_PCM_FMT_U32)
+                                   | BIT(VIRTIO_SND_PCM_FMT_FLOAT);
+@@ -325,6 +326,8 @@ static AudioFormat virtio_snd_get_qemu_format(uint32_t format)
+     CASE(S8)
+     CASE(U16)
+     CASE(S16)
++    case VIRTIO_SND_PCM_FMT_S24_3:
++        return AUDIO_FORMAT_F32;
+     CASE(U32)
+     CASE(S32)
+     case VIRTIO_SND_PCM_FMT_FLOAT:
+@@ -445,12 +448,14 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
+     stream->info.direction = stream_id < s->snd_conf.streams / 2 +
+         (s->snd_conf.streams & 1) ? VIRTIO_SND_D_OUTPUT : VIRTIO_SND_D_INPUT;
+     stream->info.hdr.hda_fn_nid = VIRTIO_SOUND_HDA_FN_NID;
+-    stream->info.features = 0;
++    stream->info.features = BIT(VIRTIO_SND_PCM_F_EVT_XRUNS);
+     stream->info.channels_min = 1;
+     stream->info.channels_max = as.nchannels;
+     stream->info.formats = supported_formats;
+     stream->info.rates = supported_rates;
+     stream->params = *params;
++    stream->xrun_armed = false;
++    stream->xrun_reported = false;
+ 
+     stream->positions[0] = VIRTIO_SND_CHMAP_FL;
+     stream->positions[1] = VIRTIO_SND_CHMAP_FR;
+@@ -791,17 +796,87 @@ static void virtio_snd_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+     virtio_snd_process_cmdq(s);
+ }
+ 
++static void virtio_snd_eventq_clear(VirtIOSound *s)
++{
++    VirtIOSoundEvent *event;
++
++    WITH_QEMU_LOCK_GUARD(&s->eventq_mutex) {
++        while (!QSIMPLEQ_EMPTY(&s->eventq)) {
++            event = QSIMPLEQ_FIRST(&s->eventq);
++            QSIMPLEQ_REMOVE_HEAD(&s->eventq, entry);
++            g_free(event->elem);
++            g_free(event);
++        }
++    }
++}
++
++static bool virtio_snd_notify_xrun(VirtIOSoundPCMStream *stream)
++{
++    VirtIOSound *s = stream->s;
++    VirtQueue *vq = s->queues[VIRTIO_SND_VQ_EVENT];
++    VirtIOSoundEvent *event;
++    virtio_snd_event msg = {
++        .hdr.code = cpu_to_le32(VIRTIO_SND_EVT_PCM_XRUN),
++        .data = cpu_to_le32(stream->id),
++    };
++    bool notified = false;
++
++    if (!virtio_queue_ready(vq)) {
++        return false;
++    }
++
++    WITH_QEMU_LOCK_GUARD(&s->eventq_mutex) {
++        if (QSIMPLEQ_EMPTY(&s->eventq)) {
++            return false;
++        }
++        event = QSIMPLEQ_FIRST(&s->eventq);
++        QSIMPLEQ_REMOVE_HEAD(&s->eventq, entry);
++        if (event->elem->out_num == 0 &&
++            iov_size(event->elem->in_sg, event->elem->in_num) >= sizeof(msg) &&
++            iov_from_buf(event->elem->in_sg, event->elem->in_num, 0,
++                         &msg, sizeof(msg)) == sizeof(msg)) {
++            virtqueue_push(vq, event->elem, sizeof(msg));
++            virtio_notify(VIRTIO_DEVICE(s), vq);
++            notified = true;
++        } else {
++            virtqueue_push(vq, event->elem, 0);
++            virtio_notify(VIRTIO_DEVICE(s), vq);
++        }
++        g_free(event->elem);
++        g_free(event);
++    }
++    return notified;
++}
++
+ /*
+- * The event virtqueue handler.
+- * Not implemented yet.
+- *
+- * @vdev: VirtIOSound device
+- * @vq: event vq
++ * The event virtqueue handler. Holds device-writable buffers until a PCM
++ * notification needs to be returned to the driver.
+  */
+ static void virtio_snd_handle_event(VirtIODevice *vdev, VirtQueue *vq)
+ {
+-    qemu_log_mask(LOG_UNIMP, "virtio_snd: event queue is unimplemented.\n");
++    VirtIOSound *s = VIRTIO_SND(vdev);
++    VirtQueueElement *elem;
++    VirtIOSoundEvent *event;
++
+     trace_virtio_snd_handle_event();
++    if (!virtio_queue_ready(vq)) {
++        return;
++    }
++
++    WITH_QEMU_LOCK_GUARD(&s->eventq_mutex) {
++        while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
++            if (elem->out_num != 0 ||
++                iov_size(elem->in_sg, elem->in_num) < sizeof(virtio_snd_event)) {
++                virtqueue_push(vq, elem, 0);
++                virtio_notify(vdev, vq);
++                g_free(elem);
++                continue;
++            }
++            event = g_new0(VirtIOSoundEvent, 1);
++            event->elem = elem;
++            QSIMPLEQ_INSERT_TAIL(&s->eventq, event, entry);
++        }
++    }
+ }
+ 
+ /*
+@@ -901,6 +976,8 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
+             buffer->offset = 0;
+ 
+             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
++            stream->xrun_armed = true;
++            stream->xrun_reported = false;
+         }
+         continue;
+ 
+@@ -979,6 +1056,8 @@ static void virtio_snd_handle_rx_xfer(VirtIODevice *vdev, VirtQueue *vq)
+             buffer->size = 0;
+             buffer->offset = 0;
+             QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
++            stream->xrun_armed = true;
++            stream->xrun_reported = false;
+         }
+         continue;
+ 
+@@ -1086,8 +1165,10 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
+     vsnd->queues[VIRTIO_SND_VQ_RX] =
+         virtio_add_queue(vdev, 64, virtio_snd_handle_rx_xfer);
+     qemu_mutex_init(&vsnd->cmdq_mutex);
++    qemu_mutex_init(&vsnd->eventq_mutex);
+     QTAILQ_INIT(&vsnd->cmdq);
+     QSIMPLEQ_INIT(&vsnd->invalid);
++    QSIMPLEQ_INIT(&vsnd->eventq);
+ 
+     for (uint32_t i = 0; i < vsnd->snd_conf.streams; i++) {
+         status = virtio_snd_set_pcm_params(vsnd, i, &default_params);
+@@ -1134,6 +1215,28 @@ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
+     virtio_snd_pcm_buffer_free(buffer);
+ }
+ 
++static size_t virtio_snd_pcm_out_write(VirtIOSoundPCMStream *stream,
++                                       uint8_t *data, size_t size)
++{
++    if (stream->params.format != VIRTIO_SND_PCM_FMT_S24_3) {
++        return AUD_write(stream->voice.out, data, size);
++    }
++
++    float converted[256];
++    size_t samples = MIN(size / 3, ARRAY_SIZE(converted));
++    for (size_t i = 0; i < samples; i++) {
++        uint32_t raw = (uint32_t)data[i * 3] |
++                       (uint32_t)data[i * 3 + 1] << 8 |
++                       (uint32_t)data[i * 3 + 2] << 16;
++        int32_t value = (int32_t)(raw ^ 0x800000) - 0x800000;
++        converted[i] = (float)value / 8388607.5f;
++    }
++
++    size_t written = AUD_write(stream->voice.out, converted, samples * 4);
++    assert(written % 4 == 0);
++    return written / 4 * 3;
++}
++
+ /*
+  * AUD_* output callback.
+  *
+@@ -1146,6 +1249,11 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+     VirtIOSoundPCMBuffer *buffer;
+     size_t size;
+ 
++    if (stream->params.format == VIRTIO_SND_PCM_FMT_S24_3) {
++        available = available / (4 * stream->as.nchannels) *
++                    (3 * stream->as.nchannels);
++    }
++
+     WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+         while (!QSIMPLEQ_EMPTY(&stream->queue)) {
+             buffer = QSIMPLEQ_FIRST(&stream->queue);
+@@ -1166,9 +1274,9 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+                 buffer->populated = true;
+             }
+             for (;;) {
+-                size = AUD_write(stream->voice.out,
+-                                 buffer->data + buffer->offset,
+-                                 MIN(buffer->size, available));
++                size = virtio_snd_pcm_out_write(
++                    stream, buffer->data + buffer->offset,
++                    MIN(buffer->size, available));
+                 assert(size <= MIN(buffer->size, available));
+                 if (size == 0) {
+                     /* break out of both loops */
+@@ -1190,6 +1298,12 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+                 break;
+             }
+         }
++        if (available > 0 && QSIMPLEQ_EMPTY(&stream->queue) &&
++            stream->active && stream->xrun_armed &&
++            (stream->params.features & BIT(VIRTIO_SND_PCM_F_EVT_XRUNS)) &&
++            !stream->xrun_reported) {
++            stream->xrun_reported = virtio_snd_notify_xrun(stream);
++        }
+     }
+ }
+ 
+@@ -1227,6 +1341,33 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
+     virtio_snd_pcm_buffer_free(buffer);
+ }
+ 
++static size_t virtio_snd_pcm_in_read(VirtIOSoundPCMStream *stream,
++                                     uint8_t *data, size_t size)
++{
++    if (stream->params.format != VIRTIO_SND_PCM_FMT_S24_3) {
++        return AUD_read(stream->voice.in, data, size);
++    }
++
++    float converted[256];
++    size_t samples = MIN(size / 3, ARRAY_SIZE(converted));
++    size_t read = AUD_read(stream->voice.in, converted, samples * 4);
++    assert(read % 4 == 0);
++    samples = read / 4;
++    for (size_t i = 0; i < samples; i++) {
++        int32_t value;
++        if (converted[i] >= 1.0f) {
++            value = 8388607;
++        } else if (converted[i] < -1.0f) {
++            value = -8388608;
++        } else {
++            value = (int32_t)(converted[i] * 8388607.5f);
++        }
++        data[i * 3] = value & 0xff;
++        data[i * 3 + 1] = (value >> 8) & 0xff;
++        data[i * 3 + 2] = (value >> 16) & 0xff;
++    }
++    return samples * 3;
++}
+ 
+ /*
+  * AUD_* input callback.
+@@ -1240,6 +1381,11 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+     VirtIOSoundPCMBuffer *buffer;
+     size_t size, max_size;
+ 
++    if (stream->params.format == VIRTIO_SND_PCM_FMT_S24_3) {
++        available = available / (4 * stream->as.nchannels) *
++                    (3 * stream->as.nchannels);
++    }
++
+     WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
+         while (!QSIMPLEQ_EMPTY(&stream->queue)) {
+             buffer = QSIMPLEQ_FIRST(&stream->queue);
+@@ -1258,10 +1404,10 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+                     return_rx_buffer(stream, buffer);
+                     break;
+                 }
+-                size = AUD_read(stream->voice.in,
+-                        buffer->data + buffer->size,
+-                        MIN(available, (stream->params.period_bytes -
+-                                        buffer->size)));
++                size = virtio_snd_pcm_in_read(
++                    stream, buffer->data + buffer->size,
++                    MIN(available, (stream->params.period_bytes -
++                                    buffer->size)));
+                 if (!size) {
+                     available = 0;
+                     break;
+@@ -1280,6 +1426,12 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+                 break;
+             }
+         }
++        if (available > 0 && QSIMPLEQ_EMPTY(&stream->queue) &&
++            stream->active && stream->xrun_armed &&
++            (stream->params.features & BIT(VIRTIO_SND_PCM_F_EVT_XRUNS)) &&
++            !stream->xrun_reported) {
++            stream->xrun_reported = virtio_snd_notify_xrun(stream);
++        }
+     }
+ }
+ 
+@@ -1331,6 +1483,8 @@ static void virtio_snd_unrealize(DeviceState *dev)
+         vsnd->pcm = NULL;
+     }
+     AUD_remove_card(&vsnd->card);
++    virtio_snd_eventq_clear(vsnd);
++    qemu_mutex_destroy(&vsnd->eventq_mutex);
+     qemu_mutex_destroy(&vsnd->cmdq_mutex);
+     virtio_delete_queue(vsnd->queues[VIRTIO_SND_VQ_CONTROL]);
+     virtio_delete_queue(vsnd->queues[VIRTIO_SND_VQ_EVENT]);
+@@ -1351,6 +1505,7 @@ static void virtio_snd_reset(VirtIODevice *vdev)
+      * must be empty otherwise.
+      */
+     g_assert(QSIMPLEQ_EMPTY(&vsnd->invalid));
++    virtio_snd_eventq_clear(vsnd);
+ 
+     WITH_QEMU_LOCK_GUARD(&vsnd->cmdq_mutex) {
+         while (!QTAILQ_EMPTY(&vsnd->cmdq)) {
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index 8dafedb27..42c68ca34 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -79,6 +79,8 @@ typedef struct VirtIOSoundPCM VirtIOSoundPCM;
+ 
+ typedef struct VirtIOSoundPCMBuffer VirtIOSoundPCMBuffer;
+ 
++typedef struct VirtIOSoundEvent VirtIOSoundEvent;
++
+ /*
+  * The VirtIO sound spec reuses layouts and values from the High Definition
+  * Audio spec (virtio/v1.2: 5.14 Sound Device). This struct handles each I/O
+@@ -150,6 +152,8 @@ struct VirtIOSoundPCMStream {
+     } voice;
+     QemuMutex queue_mutex;
+     bool active;
++    bool xrun_armed;
++    bool xrun_reported;
+     QSIMPLEQ_HEAD(, VirtIOSoundPCMBuffer) queue;
+ };
+ 
+@@ -237,6 +241,13 @@ struct VirtIOSound {
+      * callbacks.
+      */
+     QSIMPLEQ_HEAD(, VirtIOSoundPCMBuffer) invalid;
++    QemuMutex eventq_mutex;
++    QSIMPLEQ_HEAD(, VirtIOSoundEvent) eventq;
++};
++
++struct VirtIOSoundEvent {
++    VirtQueueElement *elem;
++    QSIMPLEQ_ENTRY(VirtIOSoundEvent) entry;
+ };
+ 
+ struct virtio_snd_ctrl_command {

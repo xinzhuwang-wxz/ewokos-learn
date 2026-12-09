@@ -1,0 +1,202 @@
+#ifndef EWOK_STL_DEQUE_H
+#define EWOK_STL_DEQUE_H
+
+#include "iterator"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* push_back()/push_front()/reserve() build elements with placement new, which is
+   declared in <new>.  Without it the header still compiles - a template member is
+   only checked once instantiated - and then any call fails with "no matching
+   function for call to 'operator new(size_t, T*)'".  <vector> already includes
+   <new>, which is why this went unnoticed: it only breaks in a TU that includes
+   <deque> (or <stack>/<queue>, which include nothing else) first. */
+#include <new>
+
+namespace std {
+
+template <typename T>
+class deque {
+    public:
+        typedef T value_type;
+        typedef T& reference;
+        typedef const T& const_reference;
+        typedef size_t size_type;
+        /* The rest of the names the standard requires of a container.  value_type was
+           already here, so back_inserter(deque) worked; pointer and difference_type
+           were not, so anything naming them - or anything feeding a deque iterator to
+           std::iterator_traits and asking for difference_type - did not. */
+        typedef T* pointer;
+        typedef const T* const_pointer;
+        typedef ptrdiff_t difference_type;
+        typedef random_access_iterator<T> iterator;
+        typedef const random_access_iterator<T> const_iterator;
+        typedef std::reverse_iterator<iterator> reverse_iterator;
+        typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
+
+        deque() : data_(nullptr), size_(0), capacity_(0) {}
+
+        deque(size_t n, const T& val=T()) : data_(nullptr), size_(0), capacity_(0) {
+            for (size_t i = 0; i < n; ++i) {
+                push_back(val);
+            }
+        }
+
+        deque(const deque<T>& src) : data_(nullptr), size_(0), capacity_(0) {
+            for (size_t i = 0; i < src.size_; ++i) {
+                push_back(src.data_[i]);
+            }
+        }
+
+        ~deque() {
+            clear();
+            if (data_) {
+                free(data_);
+            }
+        }
+
+        deque<T>& operator=(const deque& rhs) {
+            if (this != &rhs) {
+                clear();
+                for (size_t i = 0; i < rhs.size_; ++i) {
+                    push_back(rhs.data_[i]);
+                }
+            }
+            return *this;
+        }
+
+        iterator begin() { return iterator(data_); }
+        const_iterator begin() const { return const_iterator(data_); }
+        iterator end() { return iterator(data_ + size_); }
+        const_iterator end() const { return const_iterator(data_ + size_); }
+
+        /* The c-prefixed and reverse pairs.  Without rbegin()/rend() the
+           reverse_iterator typedefs above would name a type nothing can produce,
+           and without cbegin()/cend() a const_iterator cannot be obtained from a
+           non-const deque - which is the shape Qt writes when it copies out of a
+           container it is about to modify. */
+        const_iterator cbegin() const { return const_iterator(data_); }
+        const_iterator cend() const { return const_iterator(data_ + size_); }
+
+        reverse_iterator rbegin() { return reverse_iterator(end()); }
+        reverse_iterator rend() { return reverse_iterator(begin()); }
+        const_reverse_iterator rbegin() const { return const_reverse_iterator(end()); }
+        const_reverse_iterator rend() const { return const_reverse_iterator(begin()); }
+        const_reverse_iterator crbegin() const { return const_reverse_iterator(end()); }
+        const_reverse_iterator crend() const { return const_reverse_iterator(begin()); }
+
+        T& operator[](size_t n) { return data_[n]; }
+        const T& operator[](size_t n) const { return data_[n]; }
+        T& at(size_t n) { return data_[n]; }
+        const T& at(size_t n) const { return data_[n]; }
+
+        T& front() { return data_[0]; }
+        const T& front() const { return data_[0]; }
+        T& back() { return data_[size_ - 1]; }
+        const T& back() const { return data_[size_ - 1]; }
+
+        size_t size() const { return size_; }
+        bool empty() const { return size_ == 0; }
+
+        void resize(size_t n, T val=T()) {
+            while (size_ > n) {
+                pop_back();
+            }
+            while (size_ < n) {
+                push_back(val);
+            }
+        }
+
+        void push_front(const T& val) {
+            if (size_ >= capacity_) {
+                reserve(capacity_ == 0 ? 16 : capacity_ * 2);
+                /* reserve() fails silently on OOM; shifting into a full (or
+                   NULL) buffer would corrupt the heap. */
+                if (size_ >= capacity_) {
+                    return;
+                }
+            }
+            // Move existing elements using placement new and copy
+            for (size_t i = size_; i > 0; --i) {
+                new (&data_[i]) T(data_[i-1]);
+                data_[i-1].~T();
+            }
+            // Construct new element
+            new (&data_[0]) T(val);
+            ++size_;
+        }
+
+        void pop_front() {
+            if (size_ > 0) {
+                // Destroy first element
+                data_[0].~T();
+                // Move remaining elements
+                for (size_t i = 0; i < size_ - 1; ++i) {
+                    new (&data_[i]) T(data_[i+1]);
+                    data_[i+1].~T();
+                }
+                --size_;
+            }
+        }
+
+        void push_back(const T& val) {
+            if (size_ >= capacity_) {
+                reserve(capacity_ == 0 ? 16 : capacity_ * 2);
+                /* Same OOM guard as push_front. */
+                if (size_ >= capacity_) {
+                    return;
+                }
+            }
+            // Use placement new to construct element in place
+            new (&data_[size_]) T(val);
+            ++size_;
+        }
+
+        void pop_back() {
+            if (size_ > 0) {
+                // Destroy last element
+                data_[size_ - 1].~T();
+                --size_;
+            }
+        }
+
+        void clear() {
+            // Destroy all elements
+            for (size_t i = 0; i < size_; ++i) {
+                data_[i].~T();
+            }
+            size_ = 0;
+        }
+
+    private:
+        T* data_;
+        size_t size_;
+        size_t capacity_;
+
+        void reserve(size_t n) {
+            if (n > capacity_) {
+                T* new_data = (T*)malloc(n * sizeof(T));
+                /* OOM: keep the old buffer, size and capacity untouched;
+                   the placement-new loop below would write through NULL. */
+                if (new_data == nullptr) {
+                    return;
+                }
+                // Move existing elements using placement new
+                for (size_t i = 0; i < size_; ++i) {
+                    new (&new_data[i]) T(data_[i]);
+                    data_[i].~T();
+                }
+                if (data_) {
+                    free(data_);
+                }
+                data_ = new_data;
+                capacity_ = n;
+            }
+        }
+};
+
+}
+
+#endif

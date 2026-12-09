@@ -1,0 +1,6 @@
+#ifndef ARCH_VIRT_PLATFORM_CTL_H
+#define ARCH_VIRT_PLATFORM_CTL_H
+
+#define VIRT_PLATFORM_SYS_OFF 0U
+
+#endif

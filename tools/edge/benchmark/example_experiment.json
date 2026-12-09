@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "experiment_id": "deterministic-fixture-ab",
+  "platform": "host",
+  "evidence_class": "fixture_only",
+  "working_directory": ".",
+  "timeout_seconds": 30,
+  "warmups": 1,
+  "metric": {
+    "name": "fixture_value",
+    "unit": "fixture-unit",
+    "direction": "higher",
+    "noise_floor_fraction": 0.01
+  },
+  "arms": {
+    "A": {
+      "command": [
+        "python3",
+        "tools/edge/benchmark/example_adapter.py",
+        "--run-dir",
+        "{run_dir}",
+        "--pair",
+        "{pair}",
+        "--role",
+        "{role}",
+        "--value",
+        "100",
+        "--text",
+        "fixture shared output"
+      ],
+      "expected_output_sha256": "1392a963d273b38730ea263508d623f0bb0afad1ae3df1fa8dcec642a7285998"
+    },
+    "B": {
+      "command": [
+        "python3",
+        "tools/edge/benchmark/example_adapter.py",
+        "--run-dir",
+        "{run_dir}",
+        "--pair",
+        "{pair}",
+        "--role",
+        "{role}",
+        "--value",
+        "103",
+        "--text",
+        "fixture shared output"
+      ],
+      "expected_output_sha256": "1392a963d273b38730ea263508d623f0bb0afad1ae3df1fa8dcec642a7285998"
+    }
+  },
+  "pairs": [
+    {
+      "id": 1,
+      "order": ["A", "B"]
+    },
+    {
+      "id": 2,
+      "order": ["B", "A"]
+    },
+    {
+      "id": 3,
+      "order": ["A", "B"]
+    },
+    {
+      "id": 4,
+      "order": ["B", "A"]
+    },
+    {
+      "id": 5,
+      "order": ["A", "B"]
+    }
+  ],
+  "recovery": {
+    "command": [
+      "python3",
+      "tools/edge/benchmark/example_adapter.py",
+      "--run-dir",
+      "{run_dir}",
+      "--pair",
+      "{pair}",
+      "--role",
+      "{role}",
+      "--value",
+      "1",
+      "--text",
+      "fixture recovered output",
+      "--invalid-first"
+    ],
+    "expected_output_sha256": "2e985b183cc66f0c7f212fc851b00868d3416d891fa32e599f9b77ae4c52b393"
+  }
+}

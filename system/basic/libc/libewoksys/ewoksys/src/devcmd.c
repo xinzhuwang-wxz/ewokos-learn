@@ -1,0 +1,553 @@
+#include <ewoksys/devcmd.h>
+#include <ewoksys/ipc.h>
+#include <ewoksys/vfs.h>
+#include <sys/shm.h>
+#include <sys/errno.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int dev_set(int dev_pid, fsinfo_t* info, int update_kind) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->add(&in, info, sizeof(fsinfo_t))->addi(&in, update_kind);
+
+    int res = ipc_call(dev_pid, FS_CMD_SET, &in, &out);
+    PF->clear(&in);
+    if(res != 0) {
+        PF->clear(&out);
+        return res;
+    }
+
+    res = proto_read_int(&out);
+    if(res != 0)
+        errno = proto_read_int(&out);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_stat(int dev_pid,  fsinfo_t* info, node_stat_t* stat) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&out);
+    PF->init(&in)->add(&in, info, sizeof(fsinfo_t));
+    int res = ipc_call(dev_pid, FS_CMD_STAT, &in, &out);
+    PF->clear(&in);
+    if(res != 0) {
+        PF->clear(&out);
+        return res;
+    }
+    res = proto_read_int(&out);
+    if(res == 0)
+        proto_read_to(&out, stat, sizeof(node_stat_t));
+
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_get_by_name(int dev_pid, const char* fname, fsinfo_t* info) {
+    int res;
+    proto_t in, out;
+    PF->init(&in)->adds(&in, fname);
+    PF->init(&out);
+    res = ipc_call(dev_pid, FS_CMD_GET, &in, &out);
+    PF->clear(&in);
+    if(res == 0) {
+        res = proto_read_int(&out); //res = node
+        if(res == 0) {
+            if(info != NULL){
+                proto_read_to(&out, info, sizeof(fsinfo_t));
+                //fix me: update stat form device
+                //dev_stat(info->mount_pid, info, &info->stat);
+            }
+        }
+        else
+            res = -1;
+    }
+    PF->clear(&out);
+    return res;	
+}
+
+fsinfo_t* dev_kids(int dev_pid, fsinfo_t* info, uint32_t *num) {
+    fsinfo_t* ret = NULL;
+    if(info == NULL)
+        return NULL;
+
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->
+        addi(&in, info->node)->
+        add(&in, info, sizeof(fsinfo_t));
+    int res = ipc_call(info->mount_pid, FS_CMD_KIDS, &in, &out);	
+    if(res == 0) {
+        uint32_t n = proto_read_int(&out);
+        *num = n;
+        if(n > 0) {
+            ret = (fsinfo_t*)malloc(n * sizeof(fsinfo_t));
+            proto_read_to(&out, ret, n * sizeof(fsinfo_t));
+        }
+    }
+    PF->clear(&out);
+    PF->clear(&in);
+    return ret;
+}
+
+static int dev_unlink_mount_path(int dev_pid, const char* fullname,
+        char* dev_fname, size_t dev_fname_sz) {
+    if(fullname == NULL || dev_fname == NULL || dev_fname_sz == 0)
+        return -1;
+    size_t best_len = 0;
+    const char* best_relative = NULL;
+    for(int i = 0; i < FS_MOUNT_MAX; i++) {
+        mount_t mount;
+        if(vfs_get_mount_by_id(i, &mount) != 0 || mount.pid != dev_pid)
+            continue;
+        size_t len = strlen(mount.org_name);
+        while(len > 1 && mount.org_name[len - 1] == '/')
+            len--;
+        if(len == 0)
+            continue;
+        const char* relative;
+        if(len == 1 && mount.org_name[0] == '/') {
+            if(fullname[0] != '/')
+                continue;
+            relative = fullname;
+        }
+        else {
+            if(strncmp(fullname, mount.org_name, len) != 0 ||
+                    (fullname[len] != 0 && fullname[len] != '/'))
+                continue;
+            relative = fullname + len;
+        }
+        if(len > best_len) {
+            best_len = len;
+            best_relative = relative;
+        }
+    }
+    if(best_relative == NULL)
+        return -1;
+    if(best_relative[0] == 0)
+        best_relative = "/";
+    size_t len = strlen(best_relative);
+    if(len >= dev_fname_sz)
+        return -1;
+    memcpy(dev_fname, best_relative, len + 1);
+    return 0;
+}
+
+int dev_unlink(int dev_pid, ewokos_addr_t node, const char* fname) {
+    /* Resolve relative operands against the caller's cwd, then translate the
+     * longest matching mount prefix into the daemon's filesystem namespace.
+     * The daemon resolves from its own root inode, not the caller's namespace.
+     * If the target mount cannot be found, retain the previous absolute-path
+     * behaviour; server-side permission checks are unchanged. */
+    char fullname[FS_FULL_NAME_MAX+1] = {0};
+    char dev_fname[FS_FULL_NAME_MAX+1] = {0};
+    vfs_fullname(fname, fullname, FS_FULL_NAME_MAX);
+    const char* target = fullname;
+    if(dev_unlink_mount_path(dev_pid, fullname, dev_fname, sizeof(dev_fname)) == 0)
+        target = dev_fname;
+
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->addi(&in, node)->adds(&in, target);
+
+    int res = ipc_call(dev_pid, FS_CMD_UNLINK, &in, &out);
+    PF->clear(&in);
+    if(res != 0) {
+        PF->clear(&out);
+        return res;
+    }
+
+    res = proto_read_int(&out);
+    if(res != 0)
+        errno = proto_read_int(&out);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_open(int dev_pid, int fd, fsinfo_t* info, int oflag) {
+    proto_t in, out;
+    PF->init(&out);
+    /* Ship the whole fsinfo the vfsd just handed us: the driver then needs no
+     * extra VFS_GET_BY_NODE round trip, which also closes the window where an
+     * announimous node created by VFS_OPEN is not visible yet/anymore. */
+    PF->init(&in)->
+        addi(&in, fd)->
+        addi(&in, info->node)->
+        add(&in, info, sizeof(fsinfo_t))->
+        addi(&in, oflag);
+
+    int res = ipc_call(dev_pid, FS_CMD_OPEN, &in, &out);
+    PF->clear(&in);
+    if(res != 0) {
+        PF->clear(&out);
+        return res;
+    }
+    res =	proto_read_int(&out);
+    if(res != 0)
+        errno = proto_read_int(&out);
+    else
+        proto_read_to(&out, info, sizeof(fsinfo_t));
+
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+#define SHM_ON  256
+#define SHM_MAX (1024*256)
+
+/*
+ * Per-fd persistent transfer buffer cache.
+ *
+ * Reads and writes need distinct segments: a socket can have one thread
+ * receiving while another is sending. The per-direction lock also keeps two
+ * same-direction calls from overwriting a segment while its IPC is in flight.
+ * Segments are freed on close and their stale pointers dropped after fork.
+ */
+#define IO_SHM_READ  0
+#define IO_SHM_WRITE 1
+#define IO_SHM_DIRS  2
+
+typedef struct {
+    int32_t  shm_id;
+    void*    addr;
+    uint32_t size;
+    pthread_mutex_t lock;
+} io_shm_t;
+
+static io_shm_t _io_shm[MAX_OPEN_FILE_PER_PROC][IO_SHM_DIRS];
+
+/* Caller holds c->lock. */
+static void* get_io_shm(io_shm_t* c, int fd, int dir) {
+    if(c->addr != NULL)
+        return c->addr;
+
+    /*
+     * Always allocate the segment at the maximum transfer size. A keyed
+     * segment can outlive this fd's close() while a server still holds a
+     * mapping, and shmget() returns the existing segment WITHOUT resizing;
+     * fixing the size at SHM_MAX makes every (re)use large enough and removes
+     * any grow/overflow path.
+     *
+     * Keyed (non-private) 0666 segment: the fs/device server is an unrelated
+     * process and cannot map an IPC_PRIVATE (family-only) segment. Key is
+     * unique per (fd, direction, pid) and stable across calls so the
+     * server-side mapping cache stays warm.
+     */
+    key_t key = ((key_t)(fd * IO_SHM_DIRS + dir + 1) << 16) |
+            (getpid() & 0xffff);
+    int32_t shm_id = shmget(key, SHM_MAX, 0666|IPC_CREAT);
+    if(shm_id == -1)
+        return NULL;
+    void* shm = shmat(shm_id, 0, 0);
+    if(shm == (void*)-1) {
+        shmctl(shm_id, IPC_RMID, NULL);
+        return NULL;
+    }
+
+    c->shm_id = shm_id;
+    c->addr = shm;
+    c->size = SHM_MAX;
+    return shm;
+}
+
+void dev_io_on_close(int fd) {
+    if(fd < 0 || fd >= MAX_OPEN_FILE_PER_PROC)
+        return;
+    for(int dir=0; dir<IO_SHM_DIRS; dir++) {
+        io_shm_t* c = &_io_shm[fd][dir];
+        pthread_mutex_lock(&c->lock);
+        if(c->addr != NULL)
+            shmdt(c->addr);
+        c->addr = NULL;
+        c->shm_id = -1;
+        c->size = 0;
+        pthread_mutex_unlock(&c->lock);
+    }
+}
+
+void dev_io_on_fork(void) {
+    /* The child is single-threaded and never mapped these pages. */
+    for(uint32_t i=0; i<MAX_OPEN_FILE_PER_PROC; i++) {
+        for(int dir=0; dir<IO_SHM_DIRS; dir++) {
+            io_shm_t* c = &_io_shm[i][dir];
+            c->addr = NULL;
+            c->shm_id = -1;
+            c->size = 0;
+            c->lock = PTHREAD_MUTEX_INITIALIZER;
+        }
+    }
+}
+
+int dev_read(int dev_pid, int fd, fsinfo_t* info, off_t offset, void* buf, uint32_t size) {
+    int32_t shm_id = -1;
+    void* shm = NULL;
+    io_shm_t* io = NULL;
+    if(size > SHM_MAX)
+        size = SHM_MAX;
+    if(size > SHM_ON && fd >= 0 && fd < MAX_OPEN_FILE_PER_PROC) {
+        io = &_io_shm[fd][IO_SHM_READ];
+        pthread_mutex_lock(&io->lock);
+        shm = get_io_shm(io, fd, IO_SHM_READ);
+        if(shm != NULL)
+            shm_id = io->shm_id;
+        else {
+            pthread_mutex_unlock(&io->lock);
+            io = NULL;
+        }
+    }
+
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->
+        addi(&in, fd)->
+        addi(&in, info->node)->
+        addi(&in, size)->
+        addi64(&in, offset)->
+        addi(&in, shm_id)->
+        add(&in, info, sizeof(fsinfo_t));
+
+    int res = -1;
+    if(ipc_call(dev_pid, FS_CMD_READ, &in, &out) == 0) {
+        int rd = proto_read_int(&out);
+        res = rd;
+        if(rd > 0) {
+            if(shm_id != -1 && shm != NULL)
+                memcpy(buf, shm, rd);
+            else
+                proto_read_to(&out, buf, rd);
+        }
+        else if(rd < 0 && out.size > out.offset) {
+            errno = proto_read_int(&out);
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    if(io != NULL)
+        pthread_mutex_unlock(&io->lock);
+    return res;
+}
+
+int dev_write(int dev_pid, int fd, fsinfo_t* info, off_t offset, const void* buf, uint32_t size) {
+    int32_t shm_id = -1;
+    void* shm = NULL;
+    io_shm_t* io = NULL;
+    if(size > SHM_MAX)
+        size = SHM_MAX;
+    if(size >= SHM_ON && fd >= 0 && fd < MAX_OPEN_FILE_PER_PROC) {
+        io = &_io_shm[fd][IO_SHM_WRITE];
+        pthread_mutex_lock(&io->lock);
+        shm = get_io_shm(io, fd, IO_SHM_WRITE);
+        if(shm != NULL) {
+            shm_id = io->shm_id;
+            memcpy(shm, buf, size);
+        }
+        else {
+            pthread_mutex_unlock(&io->lock);
+            io = NULL;
+        }
+    }
+
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->
+        addi(&in, fd)->
+        addi(&in, info->node)->
+        addi64(&in, offset)->
+        addi(&in, shm_id)->
+        add(&in, info, sizeof(fsinfo_t));
+    if(shm_id == -1)
+        PF->add(&in, buf, size);
+    else
+        PF->addi(&in, size);
+
+    int res = -1;
+    if(ipc_call(dev_pid, FS_CMD_WRITE, &in, &out) == 0) {
+        int r = proto_read_int(&out);
+        proto_read_to(&out, info, sizeof(fsinfo_t));
+        res = r;
+        if(r < 0 && out.size > out.offset) {
+            errno = proto_read_int(&out);
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    if(io != NULL)
+        pthread_mutex_unlock(&io->lock);
+    return res;
+}
+
+int dev_create(int dev_pid, fsinfo_t* info_to, fsinfo_t* info) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->addi(&in, info_to->node)->addi(&in, info->node);
+
+    int res = -1;
+    if(ipc_call(dev_pid, FS_CMD_CREATE, &in, &out) == 0) {
+        res = proto_read_int(&out);
+        if(res == 0)
+            proto_read_to(&out, info, sizeof(fsinfo_t));
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_poll(int dev_pid, int fd, fsinfo_t* info, uint32_t* events) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->
+        addi(&in, fd)->
+        addi(&in, info->node)->
+        add(&in, info, sizeof(fsinfo_t));
+
+    int res = -1;
+    if(ipc_call(dev_pid, FS_CMD_POLL, &in, &out) == 0) {
+        res = proto_read_int(&out);
+        if(res == 0 && events != NULL) {
+            *events = (uint32_t)proto_read_int(&out);
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_fcntl(int dev_pid, int fd, fsinfo_t* info, int cmd, proto_t* arg_in, proto_t* arg_out) {
+    proto_t in;
+    PF->init(&in)->
+        addi(&in, fd)->
+        addi(&in, info->node)->
+        addi(&in, cmd)->
+        add(&in, info, sizeof(fsinfo_t));
+    if(arg_in == NULL)
+        PF->add(&in, NULL, 0);
+    else
+        PF->add(&in, arg_in->data, arg_in->size);
+
+    int res = -1;
+    proto_t out;
+    PF->init(&out);
+    if(arg_out == NULL)
+        res = ipc_call(dev_pid, FS_CMD_CNTL, &in, NULL);
+    else
+        res = ipc_call(dev_pid, FS_CMD_CNTL, &in, &out);
+
+    if(res == 0) {
+        res = proto_read_int(&out);
+        if(arg_out != NULL) {
+            proto_read_to(&out, info, sizeof(fsinfo_t));
+            int32_t sz;
+            void *p = proto_read(&out, &sz);
+            PF->copy(arg_out, p, sz);
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_flush(int dev_pid, int fd, ewokos_addr_t node, int8_t wait) {
+    proto_t in;
+    PF->init(&in)->addi(&in, fd)->addi(&in, node);
+
+    int res = -1;
+    if(wait) {
+        proto_t out;
+        PF->init(&out);
+        res = ipc_call(dev_pid, FS_CMD_FLUSH, &in, &out);
+        /* Preserve the status-only API even when a driver returns a byte
+         * count, but do not turn its negative result into success. */
+        if(res == 0 && out.size >= sizeof(int32_t) && proto_read_int(&out) < 0)
+            res = -1;
+        PF->clear(&out);
+    }
+    else
+        res = ipc_call(dev_pid, FS_CMD_FLUSH, &in, NULL);
+    PF->clear(&in);
+    return res;
+}
+
+int dev_shm(int dev_pid, int fd, ewokos_addr_t node, int* size) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->init(&in)->addi(&in, fd)->addi(&in, node);
+
+    int32_t shm_id = -1;
+    if(ipc_call(dev_pid, FS_CMD_SHM, &in, &out) == 0) {
+        shm_id = proto_read_int(&out);
+        if(size != NULL)
+            *size = proto_read_int(&out);
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return shm_id;
+}
+
+int dev_write_block(int pid, const void* buf, uint32_t size, int32_t index) {
+    proto_t in, out;
+    PF->init(&out);
+    PF->format(&in, "m,i", buf, size, index);
+
+    int res = -1;
+    if(ipc_call(pid, FS_CMD_WRITE_BLOCK, &in, &out) == 0) {
+        int r = proto_read_int(&out);
+        res = r;
+        if(res == -2) {
+            errno = EAGAIN;
+            res = -1;
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return res;
+}
+
+int dev_read_block(int pid, void* buf, uint32_t size, int32_t index) {
+    int32_t shm_id = shmget(IPC_PRIVATE, size, 0666|IPC_CREAT);
+    if(shm_id == -1) 
+        return -1;
+    void* shm = shmat(shm_id, 0, 0);
+    if(shm == (void*)-1) {
+        /* destroy the never-attached segment so it cannot leak */
+        shmctl(shm_id, IPC_RMID, NULL);
+        return 0;
+    }
+
+    proto_t in, out;
+    PF->init(&out);
+    PF->format(&in, "i,i,i", size, index, shm_id);
+
+    int res = -1;
+    if(ipc_call(pid, FS_CMD_READ_BLOCK, &in, &out) == 0) {
+        int rd = proto_read_int(&out);
+        res = rd;
+        if(rd > 0) {
+            memcpy(buf, shm, rd);
+        }
+        if(res == VFS_ERR_RETRY) {
+            errno = EAGAIN;
+            res = -1;
+        }
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    shmdt(shm);
+    return res;
+}
+
+int dev_cmd_cntl(const char* fname, int cmd, proto_t* in, proto_t* out) {
+    return dev_cntl(fname, cmd, in, out);
+}
+
+#ifdef __cplusplus
+}
+#endif

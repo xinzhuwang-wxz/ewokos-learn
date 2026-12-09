@@ -1,0 +1,24 @@
+SYS_DIR=../../..
+include $(SYS_DIR)/platform/$(ARCH)/make.rule
+
+BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
+TARGET_DIR = $(BUILD_DIR)
+
+LDFLAGS = -L $(TARGET_DIR)/lib
+
+CFLAGS += -Iinclude -I $(TARGET_DIR)/include
+
+LIB_SOCKET_OBJS = $(ARCH)/src/socket.o $(ARCH)/src/inet_ntoa.o $(ARCH)/src/inet_ntop.o $(ARCH)/src/inet_pton.o
+
+SOCKET = $(TARGET_DIR)/lib/libsocket.a
+
+
+$(SOCKET): $(LIB_SOCKET_OBJS)
+	$(AR) rcs $(SOCKET) $(LIB_SOCKET_OBJS)
+	cp -r include/* $(TARGET_DIR)/include
+
+
+clean:
+	rm -f $(LIB_SOCKET_OBJS)
+	rm -f $(SOCKET)
+

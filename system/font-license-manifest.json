@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "ticket": 204,
+  "scope": "system/gui/usr/system/fonts and system/xwin/usr/system/fonts",
+  "entries": [
+    {"file":"system/gui/usr/system/fonts/system.ttf","status":"retained","sha256":"a0916ed03b03a38794fc7f72783f30c3d5f5d2da38dad1673d4e44769afa610a","family":"Martian Mono","license":"SIL OFL 1.1","license_file":"system/gui/usr/system/fonts/OFL-1.1.txt","evidence":"embedded copyright and license metadata"},
+    {"file":"system/gui/usr/system/fonts/smallpixel.ttf","status":"retained","sha256":"c06e4a2fea205383fcbc32a9961ff960772c5ab87ea04dd50b7a96d3b6aee195","family":"QuanPixel 8px","license":"SIL OFL 1.1","license_file":"system/gui/usr/system/fonts/OFL-1.1.txt","evidence":"embedded copyright and license metadata"},
+    {"file":"system/xwin/usr/system/fonts/system-cn.ttf","status":"retained","sha256":"d8d36500e4663ebbf25294dc122e0ace856cfbb7564b59d2d826833f7097403c","family":"Noto Sans SC","license":"SIL OFL 1.1","license_file":"system/xwin/usr/system/fonts/OFL-1.1.txt","evidence":"embedded Adobe copyright and license metadata"},
+    {"file":"system/xwin/usr/system/fonts/Hack-Regular.ttf","status":"retained","sha256":"1409f83bc6404baf97ffe5144de0b772a58d229a4c70807191d5b91d7cb331e2","family":"Hack","license":"Hack Open Font License 2.0 and Bitstream Vera License","license_file":"embedded full licenses"},
+    {"file":"system/xwin/usr/system/fonts/Courier-Prime.ttf","status":"retained","sha256":"6cc9525b1334047445cba53f323e810331acfdf59f18f4008397d13137737b91","family":"Courier Prime","license":"SIL OFL 1.1","license_file":"embedded full license and system/xwin/usr/system/fonts/OFL-1.1.txt"},
+    {"file":"system/xwin/usr/system/fonts/Menlo.ttf","status":"removed","sha256":"49103b494429ca8050f6b0d1a10a90c311c6a43211da24ae28d1bb5cb357543f","family":"Menlo","license":"unconfirmed","reason":"Apple/Bitstream copyright metadata contains no redistribution license."},
+    {"file":"system/xwin/usr/system/fonts/decterm.ttf","status":"removed","sha256":"2ae226d77ae53264098e469bace3f8784963e5f17616fd7b90356a83ff4eb563","family":"DEC Terminal Modern","license":"free for personal use","reason":"Personal-use permission is not a snapshot redistribution grant."}
+  ]
+}

@@ -1,0 +1,21 @@
+SYS_DIR=../../..
+include $(SYS_DIR)/platform/$(ARCH)/make.rule
+
+BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
+TARGET_DIR = $(BUILD_DIR)/rootfs
+
+LDFLAGS = -L $(BUILD_DIR)/lib
+
+CFLAGS += -I $(BUILD_DIR)/include
+
+CAT_OBJS = $(ARCH)/cat.o
+
+CAT = $(TARGET_DIR)/bin/cat
+
+$(CAT): $(CAT_OBJS) \
+		$(BUILD_DIR)/lib/libewoksys.a 
+	$(LD) -Ttext=100 $(CAT_OBJS) -o $(CAT) $(LDFLAGS) $(EWOK_LIBC)
+
+clean:
+	rm -f $(CAT_OBJS)
+

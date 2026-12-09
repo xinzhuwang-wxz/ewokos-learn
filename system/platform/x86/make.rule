@@ -1,0 +1,118 @@
+AR = x86_64-elf-ar
+AS = x86_64-elf-as
+CCACHE := $(shell command -v ccache 2>/dev/null)
+CC = $(CCACHE) x86_64-elf-gcc
+CXX = $(CCACHE) x86_64-elf-c++
+LD_BIN = x86_64-elf-ld
+# ensure the output directory exists before linking (parallel-safe)
+LD = mkdir -p $(dir $@) && $(LD_BIN) -T $(SYS_DIR)/platform/x86/executable.ld
+OBJDUMP = x86_64-elf-objdump
+LIBGCC = $(shell $(CC) -print-libgcc-file-name)
+
+CFLAGS = -m64 \
+	-Wno-implicit-function-declaration \
+	-Wno-int-conversion \
+	-Wall -Wextra -fPIC \
+	-Wno-unused-parameter \
+	-fno-strict-aliasing \
+	-ffreestanding \
+	-mno-red-zone \
+    -D__ewokos__=1 \
+	-std=c99
+
+# -nostdinc++: EWOK_STL is the only C++ standard library in scope.  See the longer
+# note in system/platform/aarch64/make.rule.
+CXXFLAGS = -m64 \
+	-nostdinc++ \
+	-Wall -Wextra -fPIC \
+	-Wno-unused-parameter \
+	-pedantic \
+	-fno-rtti \
+	-fno-exceptions \
+	-fno-strict-aliasing \
+	-fno-use-cxa-atexit \
+	-ffreestanding \
+	-mno-red-zone \
+    -D__ewokos__=1 \
+	-std=c++14
+
+CFLAGS += -DARCH_BOOST
+CXXFLAGS += -DARCH_BOOST
+
+EWOK_LIBC = --start-group -lewoksys -lc -lgloss --end-group $(LIBGCC)
+EWOK_LIB_GRAPH = -lfont -lfreetype -liconbuf -lgraph -lg2dclient -lpng -ljpeg -lgif -ltga -lsvg -lz -lopenlibm -ldisplayman -ldisplay -lkeyb -lmouse $(BSP_LFLAGS)
+EWOK_LIB_X = -lwidget++ -lx++ -lx -ltinyjson -lclipboard -lewokstl
+
+# --- shared objects: plugins loaded at runtime with dlopen() ---
+#
+# -shared is what makes GNU ld emit ET_DYN with a PT_DYNAMIC segment. The two
+# near-misses do not work: -r produces ET_REL, which has relocations but no
+# dynamic section, and a plain static link produces ET_EXEC, whose addresses
+# are absolute - libdl rejects it rather than silently loading it at the wrong
+# place.
+#
+# -nostdlib: EwokOS has no ET_DYN crt, and a plugin resolves every symbol
+# against the host's export table (libs/dl/gen_export.sh) instead of carrying
+# libraries of its own. Linking EWOK_LIBC into a plugin would give it a private
+# malloc, a private stdio buffer and a private copy of the VFS state, none of
+# which can work alongside the host's.
+#
+# Link a .so with $(CC), not $(LD): the driver picks the right emulation, and
+# unlike ld it must not be given -Ttext - pinning the text section of a shared
+# object would defeat the position independence that makes it loadable.
+#
+# The x86_64-elf driver silently DROPS -shared (this bare-metal toolchain is not
+# configured for shared-library output), so ld defaults to an ET_EXEC and then
+# fails on the plugin's undefined host symbols. -Wl,-shared reaches ld directly
+# and forces a proper ET_DYN, which is what libdl requires (dl_elf_map rejects
+# anything that is not ET_DYN). -shared is kept for driver-side intent.
+# libdl uses the SysV nchain to bound .dynsym; xPack ld defaults to GNU-only,
+# so emit both hash tables instead of dropping the GNU one.
+EWOK_SO_FLAGS = -shared -nostdlib -Wl,-shared -Wl,--hash-style=both
+
+# What an app that HOSTS plugins links. -ldl goes before the EWOK_LIBC group
+# because the generated export table's strong references are what make ld
+# extract the libc members a plugin might call; a table of weak references
+# would extract nothing and resolve to 0 at runtime.
+EWOK_LIB_DL = -ldl $(EWOK_LIBC)
+
+ifeq ($(DEBUG),yes)
+CFLAGS += -g
+CXXFLAGS += -g
+else
+CFLAGS += -O2
+CXXFLAGS += -O2
+endif
+
+STL_HEADERS_STAMP = $(BUILD_DIR)/include/.stl_headers_timestamp
+
+$(ARCH)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.s
+	@mkdir -p $(dir $@)
+	$(AS) -o $@ $<
+
+# System binaries are statically linked and share kernel ABI headers. Track
+# those headers so a layout change cannot leave stale objects in a new rootfs.
+CFLAGS += -MMD -MP
+CXXFLAGS += -MMD -MP
+
+DEP_FILES := $(shell find $(ARCH) -type f -name '*.d' 2>/dev/null)
+-include $(DEP_FILES)
+# Included dependency files can otherwise make their first object target the
+# default goal before the including Makefile defines its real entry point.
+.DEFAULT_GOAL :=

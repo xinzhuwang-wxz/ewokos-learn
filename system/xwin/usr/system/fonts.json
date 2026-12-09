@@ -1,0 +1,7 @@
+[
+    {"name": "system", "file": "/usr/system/fonts/system.ttf"},
+    {"name": "smallpixel", "file": "/usr/system/fonts/smallpixel.ttf"},
+    {"name": "Hack-Regular", "file": "/usr/system/fonts/Hack-Regular.ttf"},
+    {"name": "Courier-Prime", "file": "/usr/system/fonts/Courier-Prime.ttf"},
+    {"name": "system-cn", "file": "/usr/system/fonts/system-cn.ttf"}
+]

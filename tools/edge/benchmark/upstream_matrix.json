@@ -1,0 +1,348 @@
+{
+  "schema_version": 1,
+  "title": "EwokOS original inference leaderboard and guarded performance matrix",
+  "historical_only": true,
+  "current_measurement_status": "not_run",
+  "physical_board_status": "not_run_no_board_access",
+  "current_acceptance_policy": {
+    "decision_date": "2026-12-07",
+    "historical_values_are_accepted_baseline": true,
+    "original_and_cuda_tensorrt_rerun_required": false,
+    "physical_board_required_for_final": false,
+    "current_resource_candidate_measurement_required": true,
+    "cross_carrier_speedup_claims_allowed": false,
+    "deferred_non_blocking_tickets": [12, 13, 14, 15, 55, 63, 68, 101, 102],
+    "rule": "Reuse published original values with sources. Measure the refactored candidate on available resources; compute improvement only for comparable same-carrier/configuration baselines, otherwise report historical and current values side by side."
+  },
+  "article": {
+    "title": "EwokOS Is Setting CUDA Free",
+    "url": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+    "publication_date": "2026-12-04",
+    "scope": "Historical public reference only; not measured by ticket 10 and not a passing threshold.",
+    "reported_configuration": "Same Jetson Orin Nano Super, dual-boot EwokOS/Linux, llama.cpp CUDA backend, TensorRT Edge-LLM 0.12.0, nominal 4-bit quantization, decode tokens/second.",
+    "reported_memory_context": {
+      "linux_resident": "approximately 1.5 GB",
+      "ewokos_resident_after_boot": "approximately 330 MB",
+      "gemma4_device_side": "4.64 GiB",
+      "orin_physical_memory": "8 GB"
+    },
+    "reported_speedup_ranges": {
+      "kuda_over_llama_cpp": "1.46-1.53x",
+      "kuda_over_tensorrt": "1.10-1.48x"
+    }
+  },
+  "evidence_hierarchy": {
+    "qemu": "Functional and relative guest regression evidence only. Never an Orin or Adreno performance result.",
+    "cloud_host": "Build, adapter and host-only checks only. Never a physical-board result; AutoDL was not used by ticket 10.",
+    "orin": "Physical Jetson Orin Nano Super evidence is required for the original Orin table. The dual-boot OS, power mode, clocks, thermals, runtime artifacts and inputs must be fixed and recorded.",
+    "adreno": "Physical Radxa Dragon Q8B / SC8280XP / Adreno 690 evidence only. It cannot be extrapolated to Orin or QEMU.",
+    "historical_reference": "Public article or earlier repository measurements. Useful for recovery and comparison targets, never current execution evidence."
+  },
+  "ab_protocol": {
+    "minimum_pairs": 5,
+    "pair_order": ["AB", "BA", "AB", "BA", "AB"],
+    "required_comparisons": [
+      "For every Llama/Qwen workload, run KUDA versus llama.cpp and KUDA versus TensorRT as separate five-pair experiments; never pool runtimes into one median.",
+      "For Gemma4, preserve the public KUDA value and llama.cpp load failure without inventing a timing comparison; TensorRT remains unreported.",
+      "For an optimization, A is the clean rebuild baseline and B is the candidate under the identical runtime, model and workload; every original row needs its own five-pair experiment."
+    ],
+    "inference_metrics": {
+      "primary": "decode generated tokens/second, with generated_tokens, decode_steps and decode_ms recorded separately",
+      "secondary": ["prefill_ms and prompt_tokens", "resident/peak/device memory bytes", "model-load time and transport reported separately from decode", "output correctness and invalid-then-valid recovery as zero-tolerance guards"],
+      "aggregation": "Each metric is a separate experiment with its own direction and noise floor; do not collapse prefill, decode and memory into one score."
+    },
+    "warmup": "One warm-up per arm, excluded. On Orin also discard the first run after gpud starts, consistent with the existing handover.",
+    "controlled_conditions": [
+      "Same physical board, boot cycle where supported, gpud/service generation, desktop state and background workload.",
+      "Record OS/image/kernel/rootfs/runtime/cubin/engine SHA-256, power mode, clocks, temperature and model-load method.",
+      "Model load and warm-up are outside decode timing. Do not compare profiled and non-profiled runs.",
+      "Freeze exact prompt bytes and SHA-256, chat history, context, generated token count, sampling and EOS behavior before timing.",
+      "Disable speculative decoding for the original baseline unless the recovered original configuration proves otherwise; report generated tokens and decode steps separately.",
+      "Each measured run must pass output SHA-256/token-ID validation. Repetition must match the frozen reference text exactly.",
+      "After the measured sequence, reject one invalid input and then complete a valid request with the expected output hash.",
+      "One bounded experiment per hypothesis. A retry requires a new hypothesis; never drop slow outliers without a predeclared hardware fault and all raw values retained."
+    ],
+    "statistics": {
+      "center": "median(A) and median(B), with all raw samples and per-pair ratios retained",
+      "dispersion": "min, max, MAD and baseline range are reported",
+      "noise_band": "max(max(A)-min(A), 1.4826*MAD(A), abs(median(A))*noise_floor_fraction)",
+      "default_noise_floor_fraction": 0.01,
+      "allowed_regression": "noise_band; fixed-size artifacts set fixed_size=true and noise_band=0 for direct byte comparison",
+      "improvement": "higher-is-better: median(B)-median(A); lower-is-better: median(A)-median(B)",
+      "accept": "improvement > noise_band and every output and recovery guard passes",
+      "no_regression": "improvement >= -noise_band and every output and recovery guard passes",
+      "interpretation": "Frozen engineering gate with five pairs, not a confidence interval."
+    },
+    "missing_policy": "Any missing original command, model identity, prompt, token configuration or reference output blocks a claim of original-board replay. A new configuration must be named separately rather than silently replacing the original."
+  },
+  "model_identities": {
+    "Llama-3.2-1B": {
+      "repository_name": "Llama-3.2-1B-Instruct Q4_K_M",
+      "original_sha256": "missing",
+      "reason": "The local handover records only 807 MB / 0.74 GiB and a filename. Three public same-name candidates have different byte streams; selecting one would fabricate identity.",
+      "candidates": [
+        {
+          "repository": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+          "path": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+          "size": 807694464,
+          "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
+          "metadata": "https://huggingface.co/api/models/bartowski/Llama-3.2-1B-Instruct-GGUF/tree/main?recursive=true&expand=true"
+        },
+        {
+          "repository": "unsloth/Llama-3.2-1B-Instruct-GGUF",
+          "path": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+          "size": 807694368,
+          "sha256": "3f5a22426976ab26cfe84dba63c1d08391717abb1af893e10f1b2968d862dcc1",
+          "metadata": "https://huggingface.co/api/models/unsloth/Llama-3.2-1B-Instruct-GGUF/tree/main?recursive=true&expand=true"
+        },
+        {
+          "repository": "hugging-quants/Llama-3.2-1B-Instruct-Q4_K_M-GGUF",
+          "path": "llama-3.2-1b-instruct-q4_k_m.gguf",
+          "size": 807690656,
+          "sha256": "1d0e9419ec4e12aef73ccf4ffd122703e94c48344a96bc7c5f0f2772c2152ce3",
+          "metadata": "https://huggingface.co/api/models/hugging-quants/Llama-3.2-1B-Instruct-Q4_K_M-GGUF/tree/main?recursive=true&expand=true"
+        }
+      ]
+    },
+    "Qwen3-4B": {
+      "repository_name": "Qwen3-4B-Instruct-2507 Q4_K_M",
+      "repository": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+      "path": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      "size": 2497281120,
+      "original_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+      "status": "Recovered by the historical qwen/scripts/fetch_model.sh source plus matching handover prefix 3605803b and public HF LFS metadata; no model bytes downloaded.",
+      "historical_fetch_script": "https://raw.githubusercontent.com/MisaZhu/ewokos.projects/bc6c825a0425080fad7980f586b9c884bff9cc29/qwen/scripts/fetch_model.sh",
+      "metadata": "https://huggingface.co/api/models/unsloth/Qwen3-4B-Instruct-2507-GGUF/tree/main?recursive=true&expand=true"
+    },
+    "Gemma4-E4B": {
+      "repository_name": "gemma-4-E4B-it Q4_K_M",
+      "original_sha256": "missing",
+      "reason": "The article and local filename/size do not name the source repository or byte hash. The public candidate below is not promoted to original identity without a board-side hash or an explicit upstream link.",
+      "candidate": {
+        "repository": "unsloth/gemma-4-E4B-it-GGUF",
+        "path": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "size": 4977171584,
+        "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+        "weight_revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+        "metadata": "https://huggingface.co/api/models/unsloth/gemma-4-E4B-it-GGUF/tree/main?recursive=true&expand=true"
+      }
+    }
+  },
+  "historical_results": [
+    {
+      "id": "orin-llama-prose",
+      "platform": "orin",
+      "model": "Llama-3.2-1B",
+      "workload": "Prose / 散文",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 100.52, "llama.cpp": 65.66, "TensorRT": 67.92},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M in repository handover; original file missing", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing reference output, token IDs and hashes",
+        "missing": ["exact_model_sha256", "exact_prompt_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-llama-repetition",
+      "platform": "orin",
+      "model": "Llama-3.2-1B",
+      "workload": "Repetition / 复述",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 101.21, "llama.cpp": 66.03, "TensorRT": 68.73},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M in repository handover; original file missing", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing repetition reference text, output token IDs and hashes",
+        "missing": ["exact_model_sha256", "exact_prompt_and_repeated_text_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-llama-long-conversation",
+      "platform": "orin",
+      "model": "Llama-3.2-1B",
+      "workload": "Long conversation / 长对话",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 98.51, "llama.cpp": 65.22, "TensorRT": 68.37},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M in repository handover; original file missing", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing turn outputs, token IDs and hashes",
+        "missing": ["exact_model_sha256", "all_dialogue_turn_bytes_and_sha256", "turn_count_and_history_rendering", "prompt_token_count_per_turn", "generated_token_count_per_turn", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-qwen-prose",
+      "platform": "orin",
+      "model": "Qwen3-4B",
+      "workload": "Prose / 散文",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 29.85, "llama.cpp": 20.10, "TensorRT": 26.50},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing reference output, token IDs and hashes",
+        "missing": ["exact_prompt_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-qwen-repetition",
+      "platform": "orin",
+      "model": "Qwen3-4B",
+      "workload": "Repetition / 复述",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 29.86, "llama.cpp": 20.10, "TensorRT": 26.47},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing repetition reference text, output token IDs and hashes",
+        "missing": ["exact_prompt_and_repeated_text_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-qwen-long-conversation",
+      "platform": "orin",
+      "model": "Qwen3-4B",
+      "workload": "Long conversation / 长对话",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 28.92, "llama.cpp": 19.79, "TensorRT": 26.30},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"EwokOS KUDA": "Q4_K_M", "llama.cpp": "article nominal 4-bit; exact layout missing", "TensorRT": "article nominal 4-bit; exact method/engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing turn outputs, token IDs and hashes",
+        "missing": ["all_dialogue_turn_bytes_and_sha256", "turn_count_and_history_rendering", "prompt_token_count_per_turn", "generated_token_count_per_turn", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes"]
+      }
+    },
+    {
+      "id": "orin-gemma4-prose",
+      "platform": "orin",
+      "model": "Gemma4-E4B",
+      "workload": "Prose / 散文",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 21.95, "llama.cpp": null, "TensorRT": null},
+      "value_status": {"llama.cpp": "reported load failure due to memory", "TensorRT": "not reported"},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"all": "article nominal 4-bit; exact file, layout and engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "missing reference output, token IDs and hashes",
+        "missing": ["exact_model_sha256", "exact_prompt_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes", "tensorrt_result_status"]
+      }
+    },
+    {
+      "id": "orin-gemma4-repetition",
+      "platform": "orin",
+      "model": "Gemma4-E4B",
+      "workload": "Repetition / 复述",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 20.64, "llama.cpp": null, "TensorRT": null},
+      "value_status": {"llama.cpp": "reported load failure due to memory", "TensorRT": "not reported"},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "0.12.0; exact build missing"},
+        "quantization": {"all": "article nominal 4-bit; exact file, layout and engine missing"},
+        "commands": {"EwokOS KUDA": "missing", "llama.cpp": "missing", "TensorRT": "missing"},
+        "correctness": "Article reports exact repetition-reference match; reference text, output token IDs and hashes are missing.",
+        "missing": ["exact_model_sha256", "exact_prompt_and_repeated_text_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_commands", "reference_outputs_and_hashes", "kuda_and_llama_cpp_versions", "runtime_artifact_hashes", "tensorrt_result_status"]
+      }
+    },
+    {
+      "id": "adreno-gemma4-unspecified-workload",
+      "platform": "adreno",
+      "model": "Gemma4-E4B",
+      "workload": "missing (article does not identify prose, repetition or dialog)",
+      "unit": "tok/s",
+      "values": {"EwokOS KUDA": 14.29},
+      "evidence_class": "historical_reference",
+      "source": "https://dev.to/yorkie/ewokos-is-setting-cuda-free-k2l",
+      "replay": {
+        "model_sha256": "missing",
+        "runtime_versions": {"EwokOS KUDA": "missing"},
+        "quantization": {"EwokOS KUDA": "article nominal 4-bit; exact file missing"},
+        "commands": {"EwokOS KUDA": "missing"},
+        "correctness": "missing reference output, token IDs and hashes",
+        "missing": ["workload_identity", "exact_model_sha256", "exact_prompt_bytes_and_sha256", "prompt_token_count", "generated_token_count", "context_window", "sampling_and_eos_configuration", "raw_command", "reference_outputs_and_hashes", "kuda_version_and_artifact_hashes"]
+      }
+    }
+  ],
+  "repository_references_not_original_leaderboard": [
+    {
+      "platform": "orin",
+      "source": "projects/llm/docs/handover.md at local projects gitlink dcdca257982a4405a0c8a8b440d61fcbbbbed829",
+      "records": [
+        "Llama count smoke, 23 prompt + 64 generated: historical incremental 99.3 tok/s, not clean-build reproducible and explicitly rejected as a clean baseline by the handover.",
+        "Qwen count smoke, 22 prompt + 64 generated: 27.91 / 27.51 / 27.92 tok/s A/B/A; 1000-token 25.21 vs 24.88; output MD5 identical. These are not the article prose/repetition/dialog configurations.",
+        "Count prompt only: Count from 1 to 30 separated by commas. --temp 0; this is a regression probe, not recovered original prose/repetition/dialog input."
+      ]
+    },
+    {
+      "platform": "adreno",
+      "source": "hardwares/qcom/8gen3/docs/q8b-rebuild-llm-report-20261201.md at local hardwares gitlink 843266fad708814cf33d942c9b8a5913c54b7390",
+      "records": [
+        "Llama Q4_K_M count prompt: 16 tokens 50.70 tok/s and 96 tokens 50.20 tok/s, physical-board historical record.",
+        "Qwen Q4_K_M count prompt: 16 tokens 15.85 tok/s and 96 tokens 15.59 tok/s, physical-board historical record.",
+        "Both used --temp 0 --ignore-eos and correct generated text; full raw command, model hash and runtime artifact identity are not all present, so these are not executable original leaderboard configurations."
+      ]
+    },
+    {
+      "platform": "adreno",
+      "source": "https://github.com/MisaZhu/ewokos.projects/commit/c4471ac08ca0f2fcef98a789677ff42ef7dd8097",
+      "records": [
+        "Gemma4 repeat off 13.52 -> 14.31 tok/s with LLM_Q4F=2 and five repeated sentences token-identical to upstream. This differs from the article's 14.29 and must not be used to reconstruct its command or claim identity.",
+        "The exact five sentences and raw command remain missing."
+      ]
+    }
+  ],
+  "system_dimensions": [
+    {"dimension": "build_time_seconds", "direction": "lower", "owner_ticket": "03", "source": ".scratch/edge/evidence/03 plus clean-build logs", "status": "external_reference_only_not_rebuilt_by_10"},
+    {"dimension": "kernel_and_rootfs_image_bytes", "direction": "lower", "owner_ticket": "03", "source": "Fixed build artifacts and SHA-256 from ticket 03", "status": "external_reference_only_direct_byte_comparison"},
+    {"dimension": "cold_boot_to_shell_ms", "direction": "lower", "owner_ticket": "03", "source": "Two cold-boot serial logs and CLOCK_MONOTONIC/timestamp markers from ticket 03", "status": "external_reference_only"},
+    {"dimension": "resident_and_peak_memory_bytes", "direction": "lower", "owner_ticket": "03", "source": "/bin/sysinfo and fixed boot/workload sampling from ticket 03", "status": "external_reference_only"},
+    {"dimension": "ipc_round_trip_ms", "direction": "lower", "owner_ticket": "03", "source": "Existing ipc_call path and clock_gettime(CLOCK_MONOTONIC) sampling; no new benchmark implementation by ticket 10", "status": "external_reference_only"},
+    {"dimension": "vfs_read_latency_and_throughput", "direction": "lower latency / higher throughput", "owner_ticket": "03", "source": "Existing vfs_readfile/read path with fixed input bytes and output hash from ticket 03", "status": "external_reference_only"},
+    {"dimension": "deterministic_compute_latency", "direction": "lower", "owner_ticket": "03", "source": "Ticket 02 Iris fixture/reference output and invalid-input recovery, integrated by ticket 03", "status": "external_reference_only_not_an_llm_or_board_score"}
+  ],
+  "access_gaps": [
+    {"id": "orin-dual-boot", "gap": "No Jetson Orin Nano Super dual-boot control, serial/SSH session, fixed power/clock state or artifact deployment channel was available in this worktree.", "unblock": "Provide the same physical board with EwokOS and Linux boot paths, quiet-desktop control and raw log capture."},
+    {"id": "original-models", "gap": "No board-side SHA-256 or original download manifest for Llama and Gemma4; Qwen has strong historical metadata but the model file is not present locally.", "unblock": "Supply original GGUF hashes/manifests or the exact files for local hashing. Do not download multi-GB candidates merely to guess identity."},
+    {"id": "llama-cpp", "gap": "Original llama.cpp commit, CUDA build configuration, binary/engine hashes, command lines and logs are missing; no Linux runtime access.", "unblock": "Recover the exact checkout/build and invocation from the original Linux boot, then freeze version and output references."},
+    {"id": "tensorrt", "gap": "Only TensorRT Edge-LLM 0.12.0 is public. JetPack/CUDA/TensorRT package build, checkpoint conversion, quantization, engine hash and run command are missing; no TensorRT runtime access.", "unblock": "Supply the original engine and conversion/benchmark manifests on the same Orin Linux installation."},
+    {"id": "workloads-and-outputs", "gap": "Exact prose/repetition/dialog prompts, generated token counts, sampling/context/EOS settings and golden outputs are absent for all original rows.", "unblock": "Recover prompt/history files and raw output/token-ID logs; otherwise label any replacement workload as new, not original."},
+    {"id": "adreno-access", "gap": "No current Q8B serial/PXE/NFS control session was used; existing Q8B records are historical and the article's 14.29 workload is unidentified.", "unblock": "Provide the Q8B test rig and identify the 14.29 workload/configuration before physical replay."}
+  ],
+  "follow_up_ticket_suggestions": [
+    {"title": "Recover Orin original benchmark manifest and dual-boot artifacts", "blocked_by": "External Orin/model/runtime access; owner to record dependency", "parent_gate": "04", "acceptance": "Hash every GGUF/runtime/engine; recover exact prompt/history/token/sampling commands and golden token IDs for all eight Orin rows, or keep named missing fields explicit."},
+    {"title": "Replay Orin KUDA/llama.cpp/TensorRT matrix with five interleaved pairs", "blocked_by": "Recover Orin original benchmark manifest and dual-boot artifacts", "parent_gate": "04 and 05", "acceptance": "Run all recoverable original rows on the same physical Orin, store raw logs/config/outputs and noise analysis, pass exact-output and invalid-then-valid recovery guards; do not substitute QEMU/host values."},
+    {"title": "Identify and replay Adreno Gemma4 14.29 historical configuration", "blocked_by": "Q8B rig access and workload/model identification", "parent_gate": "04", "acceptance": "Identify the workload and exact GGUF/runtime, then replay with the same five-pair and correctness/recovery contract on Adreno 690; report separately from Orin."},
+    {"title": "Implement a physical-board inference improvement selected by measured bottleneck", "blocked_by": "Orin replay matrix and ticket 03 system baseline", "parent_gate": "04, then 05", "acceptance": "Freeze one hypothesis before code change, retain only improvement beyond the frozen noise band with all guards, and repeat the end-to-end physical-board scenario in M2."}
+  ]
+}

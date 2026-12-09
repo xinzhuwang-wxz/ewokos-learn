@@ -1,0 +1,112 @@
+AR = riscv64-unknown-elf-ar
+AS = riscv64-unknown-elf-as
+CCACHE := $(shell command -v ccache 2>/dev/null)
+CC = $(CCACHE) riscv64-unknown-elf-gcc
+CXX = $(CCACHE) clang++ --target=riscv64-unknown-elf -march=rv64g -mabi=lp64d
+LD_BIN = riscv64-unknown-elf-ld
+# ensure the output directory exists before linking (parallel-safe)
+LD = mkdir -p $(dir $@) && $(LD_BIN)
+OBJDUMP = riscv64-unknown-elf-objdump
+LIBGCC = $(shell $(CC) -print-libgcc-file-name)
+
+ARCH = riscv
+
+CFLAGS = --specs=picolibc.specs \
+		-msmall-data-limit=1 \
+		-mno-relax \
+		-Wstrict-prototypes \
+        -Wall -Wextra -fPIC \
+        -fno-builtin-printf \
+        -fno-builtin-stat \
+        -fno-builtin-memset \
+        -fno-builtin-calloc \
+        -fno-builtin-snprintf \
+        -fno-builtin-sprintf \
+        -fno-builtin-fprintf \
+        -fno-builtin-fwrite \
+        -fno-builtin-fclose \
+        -fno-builtin-realloc \
+        -Wno-overlength-strings \
+        -fno-builtin-exit \
+        -fno-builtin-stdio \
+        -fno-builtin-unistd \
+        -D__ewokos__=1 \
+        -std=c99
+
+PICOLIBC_SPECS := $(shell riscv64-unknown-elf-gcc -print-file-name=picolibc.specs)
+PICOLIBC_INCLUDE = $(abspath $(dir $(PICOLIBC_SPECS))/../../../picolibc/riscv64-unknown-elf/include)
+
+# -nostdinc++: EWOK_STL is the only C++ standard library in scope.  See the longer
+# note in system/platform/aarch64/make.rule.
+CXXFLAGS = -isystem $(PICOLIBC_INCLUDE) \
+        -nostdinc++ \
+        -pedantic -Wall -Wextra -fPIC  \
+		-msmall-data-limit=1 \
+		-mno-relax \
+        -fno-builtin-printf \
+        -fno-builtin-memset \
+        -fno-builtin-snprintf \
+        -fno-builtin-sprintf \
+        -fno-builtin-fprintf \
+        -fno-builtin-fread \
+        -fno-builtin-fwrite \
+        -fno-builtin-fclose \
+        -fno-builtin-realloc \
+        -Wno-overlength-strings \
+        -fno-builtin-exit \
+        -fno-builtin-stdio \
+        -fno-builtin-unistd \
+        -fno-rtti \
+        -fno-exceptions \
+        -fno-use-cxa-atexit \
+        -D__ewokos__=1 \
+        -std=c++14
+
+CFLAGS += -D __bss_start__=__bss_start -D __bss_end__=__BSS_END__
+CXXFLAGS += -D __bss_start__=__bss_start -D __bss_end__=__BSS_END__
+CFLAGS +=  -g -DARCH_BOOST
+CFLAGS := $(CFLAGS) $(if $(filter -O0 -O1 -O2 -O3 -Os -Og -Oz -Ofast,$(CFLAGS)),,-O2)
+CXXFLAGS +=  -g -DARCH_BOOST
+CXXFLAGS := $(CXXFLAGS) $(if $(filter -O0 -O1 -O2 -O3 -Os -Og -Oz -Ofast,$(CXXFLAGS)),,-O2)
+
+EWOK_LIBC = --start-group -lewoksys -lc -lgloss --end-group $(LIBGCC)
+EWOK_LIB_GRAPH = -lfont -lfreetype -liconbuf -lgraph -lg2dclient -lpng -ljpeg -lgif -ltga -lsvg -lz -lopenlibm -ldisplayman -ldisplay -lkeyb -lmouse $(BSP_LFLAGS)
+EWOK_LIB_X = -lwidget++ -lx++ -lx -ltinyjson -lclipboard -lewokstl
+EWOK_SO_FLAGS = -shared -nostdlib
+LLD = $(shell command -v ld.lld-14 2>/dev/null || command -v ld.lld 2>/dev/null)
+EWOK_SO_LD = $(LLD) -shared --allow-shlib-undefined
+EWOK_SO_SONAME = -soname=
+EWOK_LIB_DL = -ldl $(EWOK_LIBC)
+
+STL_HEADERS_STAMP = $(BUILD_DIR)/include/.stl_headers_timestamp
+
+$(ARCH)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/%.o: %.s
+	@mkdir -p $(dir $@)
+	$(AS) $(ARCH_CFLAGS) -o $@ $<
+
+# System binaries are statically linked and share kernel ABI headers. Track
+# those headers so a layout change cannot leave stale objects in a new rootfs.
+CFLAGS += -MMD -MP
+CXXFLAGS += -MMD -MP
+
+DEP_FILES := $(shell find $(ARCH) -type f -name '*.d' 2>/dev/null)
+-include $(DEP_FILES)
+# Included dependency files can otherwise make their first object target the
+# default goal before the including Makefile defines its real entry point.
+.DEFAULT_GOAL :=

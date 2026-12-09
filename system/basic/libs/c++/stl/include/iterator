@@ -1,0 +1,888 @@
+#ifndef EWOK_STL_ITERATOR_H
+#define EWOK_STL_ITERATOR_H
+
+#include <stddef.h>
+/* For std::move in the insert iterators' rvalue assignment.  <utility> pulls in
+   <type_traits> and <stddef.h> and never includes <iterator>, so there is no
+   cycle. */
+#include <utility>
+/* For std::less.  Qt's qcontainertools_impl.h includes exactly two headers,
+   <QtCore/qglobal.h> and <iterator>, and then defaults a template parameter to
+   std::less<const T *> (line 63).  libstdc++ satisfies that transitively
+   because its <iterator> reaches <bits/stl_function.h>; this one did not, and
+   qglobal.h is included by nearly everything, so the omission showed up as 13
+   "'less' in namespace 'std' does not name a template type" diagnostics.
+   No cycle: <functional> pulls in <new>, <type_traits> and <utility>, none of
+   which include <iterator>. */
+#include <functional>
+
+namespace std {
+
+/* begin/end for raw arrays.
+
+   qrandom.cpp:309 does `Q_ASSERT(end <= std::end(scratch))` where scratch is a
+   quint32[12].  The container forms below cannot match an array - it has no
+   .begin() member - so without these the call has no viable overload.  Placed
+   here at the top rather than at the bottom of the file because they depend on
+   nothing else in it. */
+template <typename T, size_t N>
+inline T* begin(T (&array)[N]) { return array; }
+
+template <typename T, size_t N>
+inline T* end(T (&array)[N]) { return array + N; }
+
+template <typename T, size_t N>
+inline const T* cbegin(const T (&array)[N]) { return array; }
+
+template <typename T, size_t N>
+inline const T* cend(const T (&array)[N]) { return array + N; }
+
+// Iterator tags
+struct input_iterator_tag {};
+struct output_iterator_tag {};
+struct forward_iterator_tag : input_iterator_tag {};
+struct bidirectional_iterator_tag : forward_iterator_tag {};
+struct random_access_iterator_tag : bidirectional_iterator_tag {};
+
+// Forward declarations
+struct input_iterator_tag;
+struct output_iterator_tag;
+struct forward_iterator_tag;
+struct bidirectional_iterator_tag;
+struct random_access_iterator_tag;
+
+template <typename Char, typename Traits> class basic_streambuf;
+template <typename Char> struct char_traits;
+
+/* iterator_traits primary template, SFINAE-friendly.
+
+   This is not a refinement.  Without it QVector<int> cannot be constructed from
+   two ints, and qfontsubset.cpp:184 is exactly that:
+
+       QVector<int> reverseMap(0x10000, 0);
+
+   qvector.h offers two candidates - QVector(int size, const T &t) and, guarded
+   by QtPrivate::IfIsInputIterator<InputIterator>, the range constructor
+   QVector(InputIterator first, InputIterator last).  The guard expands to
+
+       enable_if<is_convertible<
+           typename iterator_traits<Iterator>::iterator_category,
+           input_iterator_tag>::value>
+
+   which asks iterator_traits<int> whether it has an iterator_category.  The
+   answer must be "no", reported as a substitution failure in the immediate
+   context, so that the range constructor drops out and (int, int) binds to
+   (size, t).
+
+   The unconditional form this replaces answered with a hard error instead:
+
+       iterator:60: error: 'int' is not a class, struct, or union type
+          using difference_type = typename Iterator::difference_type;
+
+   Implicitly instantiating a class template is not part of the immediate
+   context, so SFINAE could not catch it: the diagnostic escaped the
+   substitution and killed the translation unit.  [iterator.traits]/2 says the
+   same thing from the other direction - iterator_traits may be specialized only
+   for an iterator type, and for anything else the primary template has to be
+   empty.
+
+   Detection is a void_t specialization on all five member types at once, which
+   is the shape libstdc++ uses.  All five rather than only iterator_category
+   because a type supplying some of them is not an iterator, and half-populated
+   traits are what make a later `typename iterator_traits<X>::value_type` fail
+   somewhere far from the cause. */
+namespace ewok_iterator_detail {
+
+template <typename Iterator, typename = void>
+struct traits {};
+
+template <typename Iterator>
+struct traits<Iterator, void_t<typename Iterator::difference_type,
+                               typename Iterator::value_type,
+                               typename Iterator::pointer,
+                               typename Iterator::reference,
+                               typename Iterator::iterator_category>> {
+    using difference_type = typename Iterator::difference_type;
+    using value_type = typename Iterator::value_type;
+    using pointer = typename Iterator::pointer;
+    using reference = typename Iterator::reference;
+    using iterator_category = typename Iterator::iterator_category;
+};
+
+} // namespace ewok_iterator_detail
+
+template <typename Iterator>
+struct iterator_traits : ewok_iterator_detail::traits<Iterator> {};
+
+// iterator_traits specialization for pointers
+template <typename T>
+struct iterator_traits<T*> {
+    using difference_type = ptrdiff_t;
+    using value_type = T;
+    using pointer = T*;
+    using reference = T&;
+    using iterator_category = random_access_iterator_tag;
+};
+
+// iterator_traits specialization for const pointers
+template <typename T>
+struct iterator_traits<const T*> {
+    using difference_type = ptrdiff_t;
+    using value_type = T;
+    using pointer = const T*;
+    using reference = const T&;
+    using iterator_category = random_access_iterator_tag;
+};
+
+// istreambuf_iterator
+template <typename Char, typename Traits>
+class istreambuf_iterator {
+public:
+    using char_type = Char;
+    using traits_type = Traits;
+    using int_type = typename Traits::int_type;
+    using iterator_category = input_iterator_tag;
+    using value_type = Char;
+    using difference_type = ptrdiff_t;
+    using pointer = const Char*;
+    using reference = const Char&;
+
+private:
+    basic_streambuf<Char, Traits>* sbuf_;
+    mutable int_type value_;
+    mutable bool value_valid_;
+
+    void read() const {
+        if (sbuf_ && !value_valid_) {
+            value_ = sbuf_->sbumpc();
+            value_valid_ = true;
+        }
+    }
+
+public:
+    istreambuf_iterator() : sbuf_(nullptr), value_(Traits::eof()), value_valid_(true) {}
+
+    istreambuf_iterator(basic_streambuf<Char, Traits>* sbuf)
+        : sbuf_(sbuf), value_(Traits::eof()), value_valid_(false) {
+        if (sbuf_) {
+            read();
+            if (value_ == Traits::eof()) {
+                sbuf_ = nullptr;
+            }
+        }
+    }
+
+    istreambuf_iterator(const istreambuf_iterator& other)
+        : sbuf_(other.sbuf_), value_(other.value_), value_valid_(other.value_valid_) {}
+
+    Char operator*() const {
+        read();
+        return Traits::to_char_type(value_);
+    }
+
+    istreambuf_iterator& operator++() {
+        read();
+        value_valid_ = false;
+        return *this;
+    }
+
+    istreambuf_iterator operator++(int) {
+        istreambuf_iterator tmp(*this);
+        ++(*this);
+        return tmp;
+    }
+
+    bool equal(const istreambuf_iterator& other) const {
+        if (sbuf_ == nullptr && other.sbuf_ == nullptr) return true;
+        if (sbuf_ == nullptr || other.sbuf_ == nullptr) return false;
+        read();
+        other.read();
+        return value_ == other.value_;
+    }
+
+    bool operator==(const istreambuf_iterator& other) const {
+        return equal(other);
+    }
+
+    bool operator!=(const istreambuf_iterator& other) const {
+        return !equal(other);
+    }
+};
+
+// ostreambuf_iterator
+template <typename Char, typename Traits>
+class ostreambuf_iterator {
+public:
+    using char_type = Char;
+    using traits_type = Traits;
+    using int_type = typename Traits::int_type;
+    using iterator_category = output_iterator_tag;
+    using value_type = void;
+    using difference_type = void;
+    using pointer = void;
+    using reference = void;
+
+private:
+    basic_streambuf<Char, Traits>* sbuf_;
+    bool failed_;
+
+public:
+    ostreambuf_iterator() : sbuf_(nullptr), failed_(false) {}
+
+    ostreambuf_iterator(basic_streambuf<Char, Traits>* sbuf)
+        : sbuf_(sbuf), failed_(false) {}
+
+    ostreambuf_iterator& operator=(Char c) {
+        if (sbuf_ && Traits::eq_int_type(sbuf_->sputc(c), Traits::eof())) {
+            failed_ = true;
+        }
+        return *this;
+    }
+
+    ostreambuf_iterator& operator*() { return *this; }
+    ostreambuf_iterator& operator++() { return *this; }
+    ostreambuf_iterator operator++(int) { return *this; }
+
+    bool failed() const { return failed_; }
+};
+
+// reverse_iterator
+template <typename Iterator>
+class reverse_iterator {
+public:
+    using iterator_type = Iterator;
+    using difference_type = typename iterator_traits<Iterator>::difference_type;
+    using value_type = typename iterator_traits<Iterator>::value_type;
+    using pointer = typename iterator_traits<Iterator>::pointer;
+    using reference = typename iterator_traits<Iterator>::reference;
+    using iterator_category = typename iterator_traits<Iterator>::iterator_category;
+
+private:
+    iterator_type base_;
+
+public:
+    reverse_iterator() : base_() {}
+    explicit reverse_iterator(iterator_type it) : base_(it) {}
+
+    template <typename U>
+    reverse_iterator(const reverse_iterator<U>& other) : base_(other.base()) {}
+
+    iterator_type base() const { return base_; }
+
+    reference operator*() const {
+        iterator_type tmp = base_;
+        return *--tmp;
+    }
+
+    pointer operator->() const {
+        return &(operator*());
+    }
+
+    reverse_iterator& operator++() {
+        --base_;
+        return *this;
+    }
+
+    reverse_iterator operator++(int) {
+        reverse_iterator tmp(*this);
+        --base_;
+        return tmp;
+    }
+
+    reverse_iterator& operator--() {
+        ++base_;
+        return *this;
+    }
+
+    reverse_iterator operator--(int) {
+        reverse_iterator tmp(*this);
+        ++base_;
+        return tmp;
+    }
+
+    reverse_iterator operator+(difference_type n) const {
+        return reverse_iterator(base_ - n);
+    }
+
+    reverse_iterator& operator+=(difference_type n) {
+        base_ -= n;
+        return *this;
+    }
+
+    reverse_iterator operator-(difference_type n) const {
+        return reverse_iterator(base_ + n);
+    }
+
+    reverse_iterator& operator-=(difference_type n) {
+        base_ += n;
+        return *this;
+    }
+
+    reference operator[](difference_type n) const {
+        return *(*this + n);
+    }
+
+    bool operator==(const reverse_iterator& other) const {
+        return base_ == other.base_;
+    }
+
+    bool operator!=(const reverse_iterator& other) const {
+        return base_ != other.base_;
+    }
+
+    bool operator<(const reverse_iterator& other) const {
+        return base_ > other.base_;
+    }
+
+    bool operator>(const reverse_iterator& other) const {
+        return base_ < other.base_;
+    }
+
+    bool operator<=(const reverse_iterator& other) const {
+        return base_ >= other.base_;
+    }
+
+    bool operator>=(const reverse_iterator& other) const {
+        return base_ <= other.base_;
+    }
+};
+
+template <typename Iterator>
+reverse_iterator<Iterator> operator+(
+    typename iterator_traits<Iterator>::difference_type n,
+    const reverse_iterator<Iterator>& it) {
+    return it + n;
+}
+
+template <typename Iterator>
+typename iterator_traits<Iterator>::difference_type operator-(
+    const reverse_iterator<Iterator>& lhs,
+    const reverse_iterator<Iterator>& rhs) {
+    return rhs.base() - lhs.base();
+}
+
+/* Output iterator adaptors.
+ *
+ * Qt leans on these hard, and on containers of its own rather than std ones:
+ *   corelib/tools/qlist.h:883        std::copy(first, last, std::back_inserter(*this));
+ *   corelib/tools/qvector.h:572      likewise
+ *   corelib/tools/qvarlengtharray.h:85  likewise
+ *   corelib/tools/qlinkedlist.h:273  std::copy(constBegin(), constEnd(),
+ *                                        std::back_inserter(tmp));   // tmp is std::list<T>
+ *   widgets/widgets/qmainwindowlayout.cpp:2219  std::inserter(item_list, ...)
+ *
+ * All the adaptor needs from its container is push_back() (or insert()), so it
+ * works for QList and friends without them being std containers.  43 uses of
+ * back_inserter, 1 of inserter, and front_inserter is used nowhere in corelib, gui,
+ * widgets or platformsupport - so it is the one adaptor deliberately left out.
+ */
+template <typename Container>
+class back_insert_iterator {
+public:
+    typedef Container container_type;
+    typedef void value_type;
+    typedef void difference_type;
+    typedef void pointer;
+    typedef void reference;
+    typedef output_iterator_tag iterator_category;
+
+protected:
+    Container* container_;
+
+public:
+    explicit back_insert_iterator(Container& c) : container_(&c) {}
+
+    back_insert_iterator& operator=(const typename Container::value_type& value) {
+        container_->push_back(value);
+        return *this;
+    }
+
+    back_insert_iterator& operator=(typename Container::value_type&& value) {
+        container_->push_back(std::move(value));
+        return *this;
+    }
+
+    /* An output iterator is written through and then advanced; dereferencing it
+       yields the iterator itself so that *it = v works. */
+    back_insert_iterator& operator*() { return *this; }
+    back_insert_iterator& operator++() { return *this; }
+    back_insert_iterator operator++(int) { return *this; }
+};
+
+template <typename Container>
+back_insert_iterator<Container> back_inserter(Container& c) {
+    return back_insert_iterator<Container>(c);
+}
+
+template <typename Container>
+class insert_iterator {
+public:
+    typedef Container container_type;
+    typedef void value_type;
+    typedef void difference_type;
+    typedef void pointer;
+    typedef void reference;
+    typedef output_iterator_tag iterator_category;
+
+protected:
+    Container* container_;
+    typename Container::iterator iter_;
+
+public:
+    insert_iterator(Container& c, typename Container::iterator it)
+        : container_(&c), iter_(it) {}
+
+    insert_iterator& operator=(const typename Container::value_type& value) {
+        iter_ = container_->insert(iter_, value);
+        ++iter_;
+        return *this;
+    }
+
+    insert_iterator& operator=(typename Container::value_type&& value) {
+        iter_ = container_->insert(iter_, std::move(value));
+        ++iter_;
+        return *this;
+    }
+
+    insert_iterator& operator*() { return *this; }
+    insert_iterator& operator++() { return *this; }
+    insert_iterator& operator++(int) { return *this; }
+};
+
+template <typename Container>
+insert_iterator<Container> inserter(Container& c, typename Container::iterator it) {
+    return insert_iterator<Container>(c, it);
+}
+
+// base_iterator (forward_iterator level)
+template <typename T>
+class base_iterator {
+public:
+    using value_type = T;
+    using difference_type = ptrdiff_t;
+    using pointer = T*;
+    using reference = T&;
+    using iterator_category = forward_iterator_tag;
+
+    base_iterator() : ptr_(nullptr) {}
+    base_iterator(T* ptr) : ptr_(ptr) {}
+    base_iterator(const base_iterator& src) : ptr_(src.ptr_) {}
+
+    base_iterator& operator=(const base_iterator& rhs) {
+        ptr_ = rhs.ptr_;
+        return *this;
+    }
+
+    base_iterator& operator++() {
+        ++ptr_;
+        return *this;
+    }
+
+    base_iterator operator++(int) {
+        base_iterator tmp(*this);
+        ++ptr_;
+        return tmp;
+    }
+
+    bool operator==(const base_iterator& rhs) const { return ptr_ == rhs.ptr_; }
+    bool operator!=(const base_iterator& rhs) const { return ptr_ != rhs.ptr_; }
+
+    /* One pair of overloads, both const-qualified, returning T& and T*.
+
+       This used to be
+           T& operator*();            const T& operator*() const;
+           T* operator->();           const T* operator->() const;
+       which conflates a const *iterator* with an iterator to *const*.  A
+       `vector<T>::iterator` holds a `T*`; making the iterator object itself
+       const makes the pointer `T* const`, not `const T*`, so dereferencing it
+       must still yield a mutable element.  That is what every standard library
+       does and what two Qt call sites depend on:
+
+         qmimedata.cpp:98      const auto it = find(format); ... it->data = data;
+                               -> `passing 'const QVariant' as 'this' argument
+                                  discards qualifiers`
+         qmimedatabase.cpp:148 auto provider = std::move(*it);
+                               -> `*it` was a const lvalue, so the move decayed
+                                  to a copy of a unique_ptr.
+
+       Dropping the non-const overloads is what makes the const one reachable
+       from a non-const iterator object too; keeping both would leave the
+       non-const one winning there and the bug alive for const objects. */
+    T& operator*() const { return *ptr_; }
+    T* operator->() const { return ptr_; }
+
+    T* base() const { return ptr_; }
+
+protected:
+    T* ptr_;
+};
+
+// bidirectional_iterator
+template <typename T>
+class bidirectional_iterator : public base_iterator<T> {
+public:
+    using base_iterator<T>::ptr_;
+    using iterator_category = bidirectional_iterator_tag;
+
+    bidirectional_iterator() : base_iterator<T>() {}
+    bidirectional_iterator(T* ptr) : base_iterator<T>(ptr) {}
+    bidirectional_iterator(const bidirectional_iterator& src) : base_iterator<T>(src) {}
+
+    bidirectional_iterator& operator=(const bidirectional_iterator& rhs) {
+        this->ptr_ = rhs.ptr_;
+        return *this;
+    }
+
+    bidirectional_iterator& operator++() {
+        ++this->ptr_;
+        return *this;
+    }
+
+    bidirectional_iterator operator++(int) {
+        bidirectional_iterator tmp(*this);
+        ++this->ptr_;
+        return tmp;
+    }
+
+    bidirectional_iterator& operator--() {
+        --this->ptr_;
+        return *this;
+    }
+
+    bidirectional_iterator operator--(int) {
+        bidirectional_iterator tmp(*this);
+        --this->ptr_;
+        return tmp;
+    }
+};
+
+// random_access_iterator
+template <typename T>
+class random_access_iterator : public bidirectional_iterator<T> {
+public:
+    using bidirectional_iterator<T>::ptr_;
+    using iterator_category = random_access_iterator_tag;
+
+    random_access_iterator() : bidirectional_iterator<T>() {}
+    random_access_iterator(T* ptr) : bidirectional_iterator<T>(ptr) {}
+    random_access_iterator(const random_access_iterator& src) : bidirectional_iterator<T>(src) {}
+
+    random_access_iterator& operator=(const random_access_iterator& rhs) {
+        this->ptr_ = rhs.ptr_;
+        return *this;
+    }
+
+    random_access_iterator& operator++() {
+        ++this->ptr_;
+        return *this;
+    }
+
+    random_access_iterator operator++(int) {
+        random_access_iterator tmp(*this);
+        ++this->ptr_;
+        return tmp;
+    }
+
+    random_access_iterator& operator--() {
+        --this->ptr_;
+        return *this;
+    }
+
+    random_access_iterator operator--(int) {
+        random_access_iterator tmp(*this);
+        --this->ptr_;
+        return tmp;
+    }
+
+    random_access_iterator operator+(ptrdiff_t n) const {
+        return random_access_iterator(this->ptr_ + n);
+    }
+
+    random_access_iterator operator-(ptrdiff_t n) const {
+        return random_access_iterator(this->ptr_ - n);
+    }
+
+    ptrdiff_t operator-(const random_access_iterator& rhs) const {
+        return this->ptr_ - rhs.ptr_;
+    }
+
+    bool operator<(const random_access_iterator& rhs) const { return this->ptr_ < rhs.ptr_; }
+    bool operator>(const random_access_iterator& rhs) const { return this->ptr_ > rhs.ptr_; }
+    bool operator<=(const random_access_iterator& rhs) const { return this->ptr_ <= rhs.ptr_; }
+    bool operator>=(const random_access_iterator& rhs) const { return this->ptr_ >= rhs.ptr_; }
+
+    random_access_iterator& operator+=(ptrdiff_t n) { this->ptr_ += n; return *this; }
+    random_access_iterator& operator-=(ptrdiff_t n) { this->ptr_ -= n; return *this; }
+
+    T& operator[](ptrdiff_t n) { return *(this->ptr_ + n); }
+    const T& operator[](ptrdiff_t n) const { return *(this->ptr_ + n); }
+};
+
+// const_random_access_iterator
+template <typename T>
+class const_random_access_iterator {
+public:
+    using difference_type = ptrdiff_t;
+    using value_type = T;
+    using pointer = const T*;
+    using reference = const T&;
+    using iterator_category = random_access_iterator_tag;
+
+protected:
+    const T* ptr_;
+
+public:
+    const_random_access_iterator() : ptr_(nullptr) {}
+    const_random_access_iterator(const T* ptr) : ptr_(ptr) {}
+    const_random_access_iterator(const const_random_access_iterator& src) : ptr_(src.ptr_) {}
+    const_random_access_iterator(const random_access_iterator<T>& src) : ptr_(src.base()) {}
+
+    const_random_access_iterator& operator=(const const_random_access_iterator& rhs) {
+        ptr_ = rhs.ptr_;
+        return *this;
+    }
+
+    const_random_access_iterator& operator++() {
+        ++ptr_;
+        return *this;
+    }
+
+    const_random_access_iterator operator++(int) {
+        const_random_access_iterator tmp(*this);
+        ++ptr_;
+        return tmp;
+    }
+
+    const_random_access_iterator& operator--() {
+        --ptr_;
+        return *this;
+    }
+
+    const_random_access_iterator operator--(int) {
+        const_random_access_iterator tmp(*this);
+        --ptr_;
+        return tmp;
+    }
+
+    const_random_access_iterator operator+(ptrdiff_t n) const {
+        return const_random_access_iterator(ptr_ + n);
+    }
+
+    const_random_access_iterator operator-(ptrdiff_t n) const {
+        return const_random_access_iterator(ptr_ - n);
+    }
+
+    ptrdiff_t operator-(const const_random_access_iterator& rhs) const {
+        return ptr_ - rhs.ptr_;
+    }
+
+    bool operator==(const const_random_access_iterator& rhs) const { return ptr_ == rhs.ptr_; }
+    bool operator!=(const const_random_access_iterator& rhs) const { return ptr_ != rhs.ptr_; }
+    bool operator<(const const_random_access_iterator& rhs) const { return ptr_ < rhs.ptr_; }
+    bool operator>(const const_random_access_iterator& rhs) const { return ptr_ > rhs.ptr_; }
+    bool operator<=(const const_random_access_iterator& rhs) const { return ptr_ <= rhs.ptr_; }
+    bool operator>=(const const_random_access_iterator& rhs) const { return ptr_ >= rhs.ptr_; }
+
+    const_random_access_iterator& operator+=(ptrdiff_t n) { ptr_ += n; return *this; }
+    const_random_access_iterator& operator-=(ptrdiff_t n) { ptr_ -= n; return *this; }
+
+    const T& operator*() const { return *ptr_; }
+    const T* operator->() const { return ptr_; }
+    const T& operator[](ptrdiff_t n) const { return *(ptr_ + n); }
+    const T* base() const { return ptr_; }
+};
+
+template <typename T>
+random_access_iterator<T> operator+(ptrdiff_t n, const random_access_iterator<T>& rhs) {
+    return rhs + n;
+}
+
+template <typename T>
+const_random_access_iterator<T> operator+(ptrdiff_t n, const const_random_access_iterator<T>& rhs) {
+    return rhs + n;
+}
+
+// Comparison operators between random_access_iterator and const_random_access_iterator
+template <typename T>
+bool operator==(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() == rhs.base();
+}
+
+template <typename T>
+bool operator==(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() == rhs.base();
+}
+
+template <typename T>
+bool operator!=(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() != rhs.base();
+}
+
+template <typename T>
+bool operator!=(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() != rhs.base();
+}
+
+template <typename T>
+bool operator<(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() < rhs.base();
+}
+
+template <typename T>
+bool operator<(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() < rhs.base();
+}
+
+template <typename T>
+bool operator>(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() > rhs.base();
+}
+
+template <typename T>
+bool operator>(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() > rhs.base();
+}
+
+template <typename T>
+bool operator<=(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() <= rhs.base();
+}
+
+template <typename T>
+bool operator<=(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() <= rhs.base();
+}
+
+template <typename T>
+bool operator>=(const random_access_iterator<T>& lhs, const const_random_access_iterator<T>& rhs) {
+    return lhs.base() >= rhs.base();
+}
+
+template <typename T>
+bool operator>=(const const_random_access_iterator<T>& lhs, const random_access_iterator<T>& rhs) {
+    return lhs.base() >= rhs.base();
+}
+
+// iterator_traits specializations
+template <typename T>
+struct iterator_traits<base_iterator<T>> {
+    using difference_type = typename base_iterator<T>::difference_type;
+    using value_type = typename base_iterator<T>::value_type;
+    using pointer = typename base_iterator<T>::pointer;
+    using reference = typename base_iterator<T>::reference;
+    using iterator_category = typename base_iterator<T>::iterator_category;
+};
+
+template <typename T>
+struct iterator_traits<bidirectional_iterator<T>> {
+    using difference_type = typename bidirectional_iterator<T>::difference_type;
+    using value_type = typename bidirectional_iterator<T>::value_type;
+    using pointer = typename bidirectional_iterator<T>::pointer;
+    using reference = typename bidirectional_iterator<T>::reference;
+    using iterator_category = typename bidirectional_iterator<T>::iterator_category;
+};
+
+template <typename T>
+struct iterator_traits<random_access_iterator<T>> {
+    using difference_type = typename random_access_iterator<T>::difference_type;
+    using value_type = typename random_access_iterator<T>::value_type;
+    using pointer = typename random_access_iterator<T>::pointer;
+    using reference = typename random_access_iterator<T>::reference;
+    using iterator_category = typename random_access_iterator<T>::iterator_category;
+};
+
+template <typename T>
+struct iterator_traits<const_random_access_iterator<T>> {
+    using difference_type = typename const_random_access_iterator<T>::difference_type;
+    using value_type = typename const_random_access_iterator<T>::value_type;
+    using pointer = typename const_random_access_iterator<T>::pointer;
+    using reference = typename const_random_access_iterator<T>::reference;
+    using iterator_category = typename const_random_access_iterator<T>::iterator_category;
+};
+
+// Iterator operations
+
+/* Swaps the values two iterators point at, rather than the iterators
+   themselves.  <algorithm>'s rotate and sort paths reach for it whenever they
+   work through a generic iterator instead of a raw pointer.  std::swap comes
+   from <utility>, which this header already includes. */
+template <typename ForwardIt1, typename ForwardIt2>
+void iter_swap(ForwardIt1 a, ForwardIt2 b) {
+    swap(*a, *b);
+}
+
+template <typename InputIterator>
+typename iterator_traits<InputIterator>::difference_type
+distance(InputIterator first, InputIterator last) {
+    return distance(first, last, typename iterator_traits<InputIterator>::iterator_category());
+}
+
+template <typename InputIterator>
+typename iterator_traits<InputIterator>::difference_type
+distance(InputIterator first, InputIterator last, input_iterator_tag) {
+    typename iterator_traits<InputIterator>::difference_type n = 0;
+    while (first != last) {
+        ++first;
+        ++n;
+    }
+    return n;
+}
+
+template <typename RandomAccessIterator>
+typename iterator_traits<RandomAccessIterator>::difference_type
+distance(RandomAccessIterator first, RandomAccessIterator last, random_access_iterator_tag) {
+    return last - first;
+}
+
+template <typename InputIterator, typename Distance>
+void advance(InputIterator& it, Distance n) {
+    advance(it, n, typename iterator_traits<InputIterator>::iterator_category());
+}
+
+template <typename InputIterator, typename Distance>
+void advance(InputIterator& it, Distance n, input_iterator_tag) {
+    while (n > 0) {
+        ++it;
+        --n;
+    }
+}
+
+template <typename BidirectionalIterator, typename Distance>
+void advance(BidirectionalIterator& it, Distance n, bidirectional_iterator_tag) {
+    if (n >= 0) {
+        while (n > 0) {
+            ++it;
+            --n;
+        }
+    } else {
+        while (n < 0) {
+            --it;
+            ++n;
+        }
+    }
+}
+
+template <typename RandomAccessIterator, typename Distance>
+void advance(RandomAccessIterator& it, Distance n, random_access_iterator_tag) {
+    it += n;
+}
+
+template <typename InputIterator>
+InputIterator next(InputIterator it, typename iterator_traits<InputIterator>::difference_type n = 1) {
+    advance(it, n);
+    return it;
+}
+
+template <typename BidirectionalIterator>
+BidirectionalIterator prev(BidirectionalIterator it, typename iterator_traits<BidirectionalIterator>::difference_type n = 1) {
+    advance(it, -n);
+    return it;
+}
+
+// Typedefs for char
+using istreambuf_iterator_char = istreambuf_iterator<char, char_traits<char>>;
+using ostreambuf_iterator_char = ostreambuf_iterator<char, char_traits<char>>;
+
+}
+
+#endif
